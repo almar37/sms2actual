@@ -1,7 +1,10 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ActualApiAdapter } from '../src/actual.js';
 
 const sdk = vi.hoisted(() => ({
+  send: vi.fn(async (_method: string, _fields: unknown) => ({})),
+  init: vi.fn(async () => ({ send: sdk.send })),
+  downloadBudget: vi.fn(async () => {}),
   getPayees: vi.fn(async () => [
     { id: 'existing-payee', name: 'Air Arabia', transfer_acct: undefined as string | undefined },
     { id: 'transfer-credit', name: 'Transfer', transfer_acct: 'credit' },
@@ -23,6 +26,9 @@ const adapter = new ActualApiAdapter({
   password: 'unused',
   syncId: 'unused',
   dataDir: '/unused',
+});
+beforeEach(async () => {
+  await adapter.initialize();
 });
 describe('Actual balance cutoff', () => {
   it.each([
@@ -49,6 +55,31 @@ describe('Actual balance cutoff', () => {
 });
 
 describe('Actual transaction updates', () => {
+  it('clears a missing outside payer without creating an empty Actual payee', async () => {
+    await adapter.updateTransactions([
+      {
+        id: 'income',
+        accountId: 'checking',
+        date: '2026-11-29',
+        amount: 10000,
+        payeeName: '',
+        categoryId: null,
+        notes: '',
+      },
+    ]);
+    expect(sdk.send).toHaveBeenCalledWith('transactions-batch-update', {
+      updated: [expect.objectContaining({ id: 'income', payee: null })],
+    });
+    expect(sdk.createPayee).not.toHaveBeenCalled();
+  });
+  it('links only the existing transaction payee and waits for the SDK mutation handler', async () => {
+    await adapter.initialize();
+    await adapter.linkTransfer('receipt', 'credit');
+    expect(sdk.send).toHaveBeenCalledWith('transactions-batch-update', {
+      updated: [{ id: 'receipt', payee: 'transfer-credit', category: null }],
+    });
+    expect(sdk.updateTransaction).not.toHaveBeenCalled();
+  });
   it('updates existing IDs with resolved payees, explicit category clearing, and notes', async () => {
     await adapter.updateTransactions([
       {
@@ -70,18 +101,19 @@ describe('Actual transaction updates', () => {
         notes: 'Fee',
       },
     ]);
-    expect(sdk.updateTransaction).toHaveBeenNthCalledWith(
-      1,
-      'tx-1',
-      expect.objectContaining({ category: null, payee: 'existing-payee', notes: 'Flight' }),
-    );
-    expect(sdk.updateTransaction).toHaveBeenNthCalledWith(
-      2,
-      'tx-2',
-      expect.objectContaining({ category: 'bills', payee: 'new-payee' }),
-    );
+    expect(sdk.send).toHaveBeenCalledExactlyOnceWith('transactions-batch-update', {
+      updated: [
+        expect.objectContaining({
+          id: 'tx-1',
+          category: null,
+          payee: 'existing-payee',
+          notes: 'Flight',
+        }),
+        expect.objectContaining({ id: 'tx-2', category: 'bills', payee: 'new-payee' }),
+      ],
+    });
     expect(sdk.createPayee).toHaveBeenCalledWith({ name: 'Bank Fees' });
-    expect(sdk.batchBudgetUpdates).toHaveBeenCalledTimes(1);
+    expect(sdk.batchBudgetUpdates).not.toHaveBeenCalled();
   });
   it('uses the SDK transfer payee so Actual maintains the linked entry', async () => {
     await adapter.updateTransactions([
@@ -96,20 +128,21 @@ describe('Actual transaction updates', () => {
         notes: '',
       },
     ]);
-    expect(sdk.updateTransaction).toHaveBeenCalledWith(
-      'tx',
-      expect.objectContaining({ payee: 'transfer-credit', category: null }),
-    );
+    expect(sdk.send).toHaveBeenCalledWith('transactions-batch-update', {
+      updated: [expect.objectContaining({ id: 'tx', payee: 'transfer-credit', category: null })],
+    });
     expect(sdk.createPayee).not.toHaveBeenCalled();
   });
 });
 
 it('changes only payee IDs during a merchant rename, preserving transaction details', async () => {
   await adapter.updatePayees(['sms-one', 'sms-two'], 'Air Arabia');
-  expect(sdk.updateTransaction.mock.calls).toEqual([
-    ['sms-one', { payee: 'existing-payee' }],
-    ['sms-two', { payee: 'existing-payee' }],
-  ]);
+  expect(sdk.send).toHaveBeenCalledExactlyOnceWith('transactions-batch-update', {
+    updated: [
+      { id: 'sms-one', payee: 'existing-payee' },
+      { id: 'sms-two', payee: 'existing-payee' },
+    ],
+  });
   expect(sdk.createPayee).not.toHaveBeenCalled();
 });
 

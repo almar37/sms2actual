@@ -34,13 +34,7 @@ For transfers, `transferIdentifiers` optionally lists destination aliases. `bill
 
 Tasker always sends the full message, so account routing changes don't require changes on your phone.
 
-For credit-card repayment receipts that omit the funding account, set an optional default in `config/accounts.yaml`:
-
-```yaml
-creditCardPaymentFundingAccount: Checking - 0131
-```
-
-Use the exact existing, open Actual account name. The service credits the card and uses Actual's transfer payee to debit the funding account as a linked transfer. This default applies only to recognized card-repayment receipts; a funding account explicitly identified in the SMS takes priority. Ordinary deposits, refunds, and purchases do not use this default. The chosen funding account is saved with each payment, and changing the default affects future payments. Restart after editing the setting. Already imported card credits require linking in Actual rather than replaying the SMS.
+Incoming transfers and card repayments use the receiving account identified in the SMS. A second Actual account is linked only when the message identifies it or you select it during review. An unidentified outside payer stays empty. Existing saved funding defaults are accepted during upgrade and have no effect on routing.
 
 D360 uses `bank: d360` and the card suffix shown in the SMS. Set `actualName` to the exact name of your existing Actual account. For an international purchase such as `JPY 878.00 (SAR 20.91)`, the service imports the SAR equivalent plus any separately reported fee and keeps the foreign amount in the notes. It never treats a yen amount as SAR. Run **Reconcile Inbox Last 7 Days** after enabling D360 to pick up messages that were previously skipped.
 
@@ -87,7 +81,7 @@ All banks share one parser engine and a set of English/Arabic rules in `config/p
 
 You can add a template when a bank uses wording the shared rules don't recognize. Add it under `templates` in `config/parsing.yaml`, then reference its ID on the bank entry in `config/banks.yaml` with `templates: [example-purchase]`.
 
-Mark an incoming card-repayment template with `kind: transfer_in` and `cardPaymentReceived: true` to allow the configured funding-account default. The same marker is supported on shared incoming-kind rules. Other transaction kinds cannot use this marker.
+Mark an incoming card-repayment template with `kind: transfer_in`. The optional `cardPaymentReceived: true` marker describes the receipt. It also works on shared incoming-kind rules. Account routing uses identifiers in the message and explicit review selections.
 
 For example:
 
@@ -114,12 +108,20 @@ Templates work as follows:
 - Pattern lists run in order. Keep specific transaction kinds, such as card payments and transfers, before generic purchases in the shared rules.
 - Fields you leave out use the shared extractors. If you override a field and its pattern doesn't match, that field stays absent.
 
-Supported fields are `accountAlias`, `accountAliases`, `from`, `to`, `iban`, `beneficiary`, `biller`, `merchant`, `principal`, `total`, `fee`, `balance`, `foreign`, `date`, `sarEquivalent`, and the boolean marker `cashback`. Amount fields describe SAR amounts; foreign amounts are stored separately. Dates use the supported formats and Riyadh timezone, falling back to the time the SMS was received. YAML templates can't run custom conversion code or accounting formulas.
+Supported fields are `accountAlias`, `accountAliases`, `from`, `to`, `iban`, `beneficiary`, `biller`, `merchant`, `principal`, `total`, `fee`, `balance`, `foreign`, `date`, `sarEquivalent`, and the boolean marker `cashback`. Amount fields describe SAR amounts and foreign amounts are stored separately. New transactions use the SMS arrival timestamp and its Riyadh calendar day. A `date` field captures changing content as template text, and legacy required-date settings remain compatible. YAML templates can't run custom conversion code or accounting formulas.
 
 Ignored notifications and review-only banks are handled before template matching. With exactly one matching template, the service uses its transaction kind and field overrides. With none, it uses the shared rules. Missing or invalid required fields send the message to `unsupported_format`; multiple matching templates do the same with reason `ambiguous_template`. Purchase, refund, transfer, and fee accounting stays in the shared engine.
+
+The web template manager stores a message class with optional literal flagged phrases. Put one phrase on each line. Any phrase selects the class before fields are extracted. Ignore templates require a phrase and stop further processing. Other classes can use the shared extractors by leaving their field pattern empty, or define a pattern containing `{amount}` and optional `{merchant}`, `{suffix}`, `{to}`, `{fee}`, `{balance}`, and `{date}` placeholders. On incoming transfers, `{suffix}` is the receiving account and `{to}` is the payer account identifier. A selected class with failed extraction stays under review. Conflicting flagged classes also require review. Legacy templates without phrases continue matching their full patterns.
 
 Test new templates against both messages they should match and messages they shouldn't. Restart after edits, and deploy bank and parser configuration together. Setup and startup validate the parser configuration and bank template references. Invalid versions, fields, flags, regexes, captures, or references are rejected.
 
 Compose mounts this file at `/config/parsing.yaml`; older deployments need to add the mount. `PARSING_CONFIG_PATH` can select another mounted location. For host development, use `PARSING_CONFIG_PATH=config/parsing.yaml`.
 
-The current parser revision is 15, which includes account-reference and transfer-identity fixes. A parser revision can trigger [reprocessing of older events](processing.md#event-status-and-review), but editing YAML alone doesn't trigger a historical replay. Imported events are never replayed.
+The current parser revision is 19, which includes phrase-first classification and incoming-transfer fixes. A parser revision can trigger [reprocessing of older events](processing.md#event-status-and-review), but editing YAML alone doesn't trigger a historical replay. Imported events are never replayed.
+
+## AI classifier
+
+Open **Connections → AI classifier** to choose OpenCode Go, OpenAI, or Anthropic, save its credentials and model, and set the minimum confidence. Select the existing expense categories the classifier may use in **AI categories**. These choices also remain available in **Accounts & cards**. An empty selection appears in classifier logs as `no_categories`.
+
+Merchant history is checked first. For a new purchase or refund merchant, the classifier attempts a bounded public web lookup using its SMS descriptor, identifies the trading name from relevant results, then chooses a supplied category. Merchant fees follow the same path when they need classification. Lookup failures, provider errors, and low-confidence results remain inspectable in the classifier logs and each message's history. The test form exercises the same merchant lookup and provider path.

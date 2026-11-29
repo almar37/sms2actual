@@ -35,8 +35,8 @@ shared:
         - source: "(?:incoming transfer|transfer received|local credit
             transfer|reverse(?:d)?
             transfer|(?:sarie\\s*)?(?:transfer\\s*)?(?:credited|credit(?!\\s+ca\
-            rd\\b))|(?:has\\s+been\\s+)?deposited(?:\\s+into)?|حوالة واردة|حوالة
-            راتب|تحويل وارد|تحويل ائتماني(?: محلي)?|حوالة ائتمانية|تم
+            rd\\b))|(?:has\\s+been\\s+)?deposited(?:\\s+into)?|حوالة\\s+(?:محلية\\s+|دولية\\s+)?وارد[ةه]?|حوالة
+            راتب|تحويل\\s+(?:محلي\\s+|محلية\\s+|دولي\\s+|دولية\\s+)?وارد[ةه]?|تحويل ائتماني(?: محلي)?|حوالة ائتمانية|تم
             إيداع|حوالة.*(?:مضافة|معكوسة)|تحويل.*(?:مضاف|معكوس))"
           flags: iu
     - value: transfer_out
@@ -294,9 +294,36 @@ templates:
         - source: '(?<value>\d{1,2}/\d{1,2}/\d{1,4}(?:\s+\d{1,2}:\d{2})?)'
           flags: u
     required: [principal, from, to]
+  - id: alrajhi-local-transfer-in
+    match:
+      - source: '^(?:حوالة|تحويل)\s+(?:محلية|دولية)\s+وارد[ةه]?(?=\s|ب|[:：]|$)'
+        flags: u
+    kind: transfer_in
+    fields:
+      from:
+        - source: '(?:^|\s)من\s*[:：]?\s*(?<value>[*xX-]*\d{3,6}(?:[;؛]\s*[^;؛]+?)?)(?=\s+(?:لـ?|إلى|الى|رسوم|مبلغ|المبلغ|الرصيد|في)(?=\s|[:：]|\d)|\s+\d{1,4}/|$)'
+          flags: iu
+        - source: '(?:^|\s)من\s*[:：]?\s*(?<value>[^\d;؛][^;؛]{0,99}?)(?=\s+(?:لـ?|إلى|الى|رسوم|مبلغ|المبلغ|الرصيد|في)(?=\s|[:：]|\d)|\s+\d{1,4}/|$)'
+          flags: iu
+      principal:
+        - source: '^(?:حوالة|تحويل)\s+(?:محلية|دولية)\s+وارد[ةه]?\s*[:：]?\s*(?:بمبلغ|مبلغ|بـ?)?\s*[:：]?\s*(?<value>\d+(?:\.\d{1,2})?)\s*(?:SAR|SR)\b'
+          flags: iu
+        - source: '^(?:حوالة|تحويل)\s+(?:محلية|دولية)\s+وارد[ةه]?\s*[:：]?\s*(?:بمبلغ|مبلغ|بـ?)?\s*[:：]?\s*(?:SAR|SR)\s*(?<value>\d+(?:\.\d{1,2})?)(?=\s|$)'
+          flags: iu
+      to:
+        - source: '(?:^|\s)(?:لـ?|إلى|الى)\s*[:：]?\s*[*xX-]*(?<value>\d{3,6})(?=\s|[;؛]|$)'
+          flags: iu
+    required: [principal, to]
+  - id: alrajhi-own-transfer-in
+    match:
+      - source: '^(?=[\s\S]*حوالة بين حساباتك)(?=[\s\S]*(?:وارد|مضاف|received|credited))'
+        flags: iu
+    kind: transfer_in
+    fields: {}
+    required: [principal, from, to]
   - id: alrajhi-own-transfer
     match:
-      - source: 'حوالة بين حساباتك'
+      - source: '^(?![\s\S]*(?:وارد|مضاف|received|credited))[\s\S]*حوالة بين حساباتك'
         flags: u
     kind: transfer_out
     fields: {}
@@ -354,7 +381,7 @@ templates:
         - source: '(?:^|\s)بـ?\s*[:：]?\s*(?:SAR|SR|ر\.?س\.?)\s*(?<value>\d+(?:\.\d{1,2})?)(?=\s|$)'
           flags: iu
       merchant: [*labelledMerchant]
-    required: [principal, accountAlias, merchant, date]
+    required: [principal, accountAlias, merchant]
   - id: alrajhi-card-purchase
     match:
       - source: '^(?:POS(?: Purchase)?|(?:Online|Internet|Card|E-?commerce) Purchase|Purchase|شراء عبر نقاط البيع|شراء عبر الإنترنت)(?=\s|$)'

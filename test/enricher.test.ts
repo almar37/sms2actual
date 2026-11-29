@@ -15,6 +15,16 @@ function completion(content: unknown, status = 200) {
   );
 }
 
+function withMerchantSearch(request: typeof fetch): typeof fetch {
+  return async (url, options) => {
+    if (String(url).startsWith('https://www.bing.com/search'))
+      return new Response(
+        '<rss><channel><item><title>Sample Books</title><link>https://books.example/</link><description>Book shop</description></item></channel></rss>',
+      );
+    return request(url, options);
+  };
+}
+
 describe('OpenCode Go enricher', () => {
   it('requests JSON without the unsupported JSON-mode parameter and accepts an eligible category', async () => {
     const request = vi.fn<typeof fetch>().mockResolvedValue(
@@ -28,7 +38,7 @@ describe('OpenCode Go enricher', () => {
     const result = await new OpenCodeGoEnricher(
       'secret-key',
       'deepseek-v4.1-flash',
-      request,
+      withMerchantSearch(request),
     ).enrich(input);
 
     expect(result).toMatchObject({
@@ -60,10 +70,18 @@ describe('OpenCode Go enricher', () => {
         reason: 'Known retailer',
       }),
     );
-    const client = new OpenCodeGoEnricher('secret-key', 'deepseek-v4.1-flash', request);
+    const client = new OpenCodeGoEnricher(
+      'secret-key',
+      'deepseek-v4.1-flash',
+      withMerchantSearch(request),
+    );
     await client.enrich(input);
     await client.enrich({ ...input, merchant: 'OTHER BOOKS' });
-    await new OpenCodeGoEnricher('secret-key', 'deepseek-v4.1-flash', request).enrich(input);
+    await new OpenCodeGoEnricher(
+      'secret-key',
+      'deepseek-v4.1-flash',
+      withMerchantSearch(request),
+    ).enrich(input);
 
     const sessions = request.mock.calls.map(([, init]) =>
       new Headers(init?.headers).get('x-opencode-session'),
@@ -93,9 +111,11 @@ describe('OpenCode Go enricher', () => {
     ['provider failure', completion({}, 500)],
   ])('records a failed result for %s', async (_name, response) => {
     const request = vi.fn<typeof fetch>().mockResolvedValue(response);
-    const result = await new OpenCodeGoEnricher('key', 'deepseek-v4.1-flash', request).enrich(
-      input,
-    );
+    const result = await new OpenCodeGoEnricher(
+      'key',
+      'deepseek-v4.1-flash',
+      withMerchantSearch(request),
+    ).enrich(input);
     expect(result.status).not.toBe('success');
   });
 
@@ -108,7 +128,9 @@ describe('OpenCode Go enricher', () => {
       });
     });
     await expect(
-      new OpenCodeGoEnricher('key', 'deepseek-v4.1-flash', request, 5).enrich(input),
+      new OpenCodeGoEnricher('key', 'deepseek-v4.1-flash', withMerchantSearch(request), 5).enrich(
+        input,
+      ),
     ).resolves.toMatchObject({ status: 'timeout' });
   });
 
@@ -121,7 +143,9 @@ describe('OpenCode Go enricher', () => {
         reason: 'x',
       }),
     );
-    await new OpenCodeGoEnricher('key', 'deepseek-v4.1-flash', request).enrich(input);
+    await new OpenCodeGoEnricher('key', 'deepseek-v4.1-flash', withMerchantSearch(request)).enrich(
+      input,
+    );
     const body = JSON.parse(String(request.mock.calls[0]![1]?.body));
     const outbound = JSON.parse(body.messages[1].content);
 
@@ -129,9 +153,10 @@ describe('OpenCode Go enricher', () => {
       'categories',
       'location',
       'merchant',
+      'merchantSearch',
       'occurredAt',
     ]);
-    expect(JSON.stringify(body)).not.toMatch(/raw|sms|balance|alias|account|personal/i);
+    expect(JSON.stringify(outbound)).not.toMatch(/raw|sms|balance|alias|account|personal/i);
   });
 });
 

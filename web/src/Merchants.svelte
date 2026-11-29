@@ -7,6 +7,7 @@
   let merchants = $state<any[]>([]),
     search = $state(''),
     form = $state<any>(null),
+    deleting = $state<any>(null),
     busy = $state(false),
     error = $state('');
   const filtered = $derived(
@@ -57,6 +58,19 @@
       notify(
         `Checked ${result.checked} Al Rajhi messages: ${result.repaired} merchant keys repaired, ${result.needsReview} need review, ${result.unavailable} lack original messages.`,
       );
+    } catch (e) {
+      notify((e as Error).message);
+    } finally {
+      busy = false;
+    }
+  }
+  async function remove() {
+    busy = true;
+    try {
+      await api('/api/console/merchants/' + encodeURIComponent(deleting.id), undefined, 'DELETE');
+      deleting = null;
+      notify('Merchant removed from sms2actual.');
+      await load();
     } catch (e) {
       notify((e as Error).message);
     } finally {
@@ -147,7 +161,17 @@
                     ? 'AI suggestion'
                     : 'SMS'}</td
             ><td class="muted">{when(m.updated_at)}</td><td
-              ><button onclick={() => edit(m)}>{m.reviewReason ? 'Review' : 'Edit'}</button></td
+              ><div class="button-row">
+                <button disabled={busy} onclick={() => edit(m)}
+                  >{m.reviewReason ? 'Review' : 'Edit'}</button
+                >
+                <button
+                  class="text-button danger"
+                  disabled={busy}
+                  onclick={() => (deleting = m)}
+                  aria-label={'Delete ' + m.payee}>Delete</button
+                >
+              </div></td
             ></tr
           >{/each}</tbody
       >
@@ -163,6 +187,35 @@
       </p>
     </div>{/if}
 </section>
+{#if deleting}<dialog
+    class="modal"
+    use:modal
+    onclose={() => (deleting = null)}
+    aria-label="Delete merchant"
+  >
+    <div class="drawer-heading">
+      <h2>Delete merchant</h2>
+      <button
+        class="icon-button"
+        aria-label="Close"
+        disabled={busy}
+        onclick={() => (deleting = null)}><Icon name="close" /></button
+      >
+    </div>
+    <div class="panel-body">
+      <p>Remove {deleting.payee} and its saved identifiers from sms2actual?</p>
+      <p>
+        Actual keeps the payee and its transactions. History refreshes will keep this merchant
+        removed. You can add its identifiers again to restore it.
+      </p>
+      <div class="form-actions">
+        <button disabled={busy} onclick={() => (deleting = null)}>Cancel</button>
+        <button class="danger" disabled={busy} onclick={remove}
+          >{busy ? 'Deleting…' : 'Delete merchant'}</button
+        >
+      </div>
+    </div>
+  </dialog>{/if}
 {#if form}<dialog class="modal" use:modal onclose={() => (form = null)} aria-label="Edit merchant">
     <div class="drawer-heading">
       <h2>{form.existing ? 'Edit merchant' : 'Remember a merchant'}</h2>

@@ -13,7 +13,7 @@
   let data = $state<any>(null),
     search = $state(''),
     status = $state('all'),
-    sort = $state('created_at'),
+    sort = $state('received_at'),
     direction = $state('desc'),
     page = $state(1),
     error = $state(''),
@@ -423,10 +423,12 @@
         <LearnFormat
           event={selected}
           {catalog}
-          onlearned={() => {
+          onlearned={(ignored) => {
             selected = null;
             notify(
-              'Format learned. This SMS is queued for import; future matching messages will use it.',
+              ignored
+                ? 'Ignore rule learned. Matching messages will be ignored.'
+                : 'Format learned. This SMS is queued for import; future matching messages will use it.',
             );
             void load();
           }}
@@ -457,7 +459,11 @@
                   >{/each}</select
               ></label
             ><label
-              >Account<select bind:value={form.accountId} required
+              >{form.kind === 'transfer_in'
+                ? 'Receiving account'
+                : transfer
+                  ? 'Source account'
+                  : 'Account'}<select bind:value={form.accountId} required
                 ><option value="" disabled>Select account</option
                 >{#each catalog.settings.accounts as account (account.id)}<option value={account.id}
                     >{account.name}</option
@@ -484,14 +490,26 @@
                     : 'Fees use the same category as this transaction.'}</small
                 >{/if}</label
             ><label class="full"
-              >Payee / merchant<input bind:value={form.payee} maxlength="100" required /></label
+              >{form.kind === 'transfer_in' ? 'Payer' : 'Payee / merchant'}<input
+                bind:value={form.payee}
+                maxlength="100"
+                required={form.kind !== 'transfer_in'}
+              />{#if form.kind === 'transfer_in'}<small
+                  >Leave empty when the message does not identify the payer.</small
+                >{/if}</label
             >{#if transfer}<label class="full"
-                >Counterparty account<select bind:value={form.targetAccountId}
+                >{form.kind === 'transfer_in' ? 'Payer account' : 'Payee account'}<select
+                  bind:value={form.targetAccountId}
                   ><option value="">External / unknown account</option
                   >{#each catalog.accounts.filter((a: any) => a.id !== form.accountId) as account (account.id)}<option
                       value={account.id}>{account.name}</option
                     >{/each}</select
-                ><small>An Actual account creates a linked transfer.</small></label
+                ><small
+                  >{form.kind === 'transfer_in'
+                    ? 'Choose the Actual account that sent the money, when identified.'
+                    : 'Choose the Actual account receiving the money, when identified.'} An Actual account
+                  creates a linked transfer.</small
+                ></label
               >{/if}{#if !linkedTransfer}<label class="full"
                 >Category{imported ? ' in Actual' : ''}<select bind:value={form.categoryId}
                   ><option value="">Use merchant mapping / AI</option

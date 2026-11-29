@@ -102,16 +102,6 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): Env {
   return envSchema.parse(source);
 }
 
-export function resolveCreditCardPaymentFundingAccount(
-  accounts: { id: string; name: string }[],
-  name?: string,
-): { id: string; name: string } | undefined {
-  if (name === undefined) return;
-  const matches = accounts.filter((account) => account.name === name);
-  if (matches.length !== 1)
-    throw new Error(`Credit-card payment funding account must resolve exactly once: ${name}`);
-  return matches[0]!;
-}
 function overlap<T>(a: T | undefined, b: T | undefined, shared: (x: T, y: T) => boolean) {
   return a === undefined || b === undefined || shared(a, b);
 }

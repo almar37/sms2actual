@@ -4,7 +4,12 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { EventStore } from '../src/db.js';
 import { PARSER_REVISION } from '../src/parser.js';
 import { Processor } from '../src/processor.js';
-import type { ActualAdapter, Enricher, ResolvedConfig } from '../src/types.js';
+import type {
+  ActualAdapter,
+  Enricher,
+  ResolvedConfig,
+  HistoricalTransaction,
+} from '../src/types.js';
 import { sevenGramMessage, sevenGramReceivedAt } from './fixtures/alrajhi-compact-pos.js';
 
 const stores: EventStore[] = [];
@@ -66,6 +71,8 @@ function setup(overrides: Partial<ResolvedConfig> = {}, importErrors: string[] =
     transactions: Parameters<ActualAdapter['importTransactions']>[1];
   }[] = [];
   const transferPayees: string[] = [];
+  const linked: { transactionId: string; targetAccountId: string }[] = [];
+  const liveRows: HistoricalTransaction[] = [];
   const actual: ActualAdapter = {
     initialize: async () => {},
     serverVersion: async () => '26.9.0',
@@ -73,13 +80,30 @@ function setup(overrides: Partial<ResolvedConfig> = {}, importErrors: string[] =
     sync: async () => {},
     accounts: async () => [],
     categories: async () => [],
-    transactions: async () => [],
+    transactions: async (accountId) => liveRows.filter((row) => row.accountId === accountId),
+    linkTransfer: async (transactionId, targetAccountId) => {
+      linked.push({ transactionId, targetAccountId });
+      const row = liveRows.find((row) => row.id === transactionId);
+      if (row) row.transferAccountId = targetAccountId;
+    },
     transferPayee: async (accountId) => {
       transferPayees.push(accountId);
       return `transfer:${accountId}`;
     },
     importTransactions: async (account, transactions) => {
       imported.push({ account, transactions });
+      if (!importErrors.length)
+        for (const transaction of transactions)
+          liveRows.push({
+            id: 'actual-id',
+            accountId: account,
+            date: transaction.date,
+            amount: transaction.amount,
+            importedId: transaction.imported_id,
+            payeeName: transaction.payee_name,
+            notes: transaction.notes,
+            transferAccountId: transaction.payee?.replace('transfer:', ''),
+          });
       return {
         added: ['actual-id'],
         updated: [],
@@ -92,6 +116,9 @@ function setup(overrides: Partial<ResolvedConfig> = {}, importErrors: string[] =
     store,
     imported,
     transferPayees,
+    linked,
+    liveRows,
+    actual,
     processor: new Processor(store, actual, ai, { ...config, ...overrides }),
   };
 }
@@ -145,7 +172,7 @@ describe('retained compact Al Rajhi POS messages', () => {
             amount: -1200,
             payee_name: 'Seven Gram',
             imported_payee: 'Seven Gram',
-            date: '2026-11-10',
+            date: '2026-11-09',
           }),
         ],
       },
@@ -156,7 +183,7 @@ describe('retained compact Al Rajhi POS messages', () => {
   });
 });
 
-describe('credit-card repayment funding defaults', () => {
+describe('incoming transfers use message evidence', () => {
   const receipt = {
     eventId: 'card-receipt',
     sender: 'AlRajhiBank',
@@ -166,34 +193,36 @@ describe('credit-card repayment funding defaults', () => {
   const funding = () => ({ id: 'alrajhi-checking-id', name: 'Alrajhi Checking' });
 
   it.each([funding(), { id: 'other-existing-account-id', name: 'Account without SMS routing' }])(
-    'links a received card payment to the configured $name account',
+    'leaves an unnamed payer blank despite a configured $name funding default',
     async (creditCardPaymentFundingAccount) => {
       const { store, imported, transferPayees, processor } = setup({
         creditCardPaymentFundingAccount,
       });
       store.enqueue(receipt);
       await processor.tick();
-      expect(transferPayees).toEqual([creditCardPaymentFundingAccount.id]);
+      expect(transferPayees).toEqual([]);
       expect(imported).toEqual([
         {
           account: 'credit-card-id',
           transactions: [
             expect.objectContaining({
               amount: 8050,
-              payee: `transfer:${creditCardPaymentFundingAccount.id}`,
+              payee_name: '',
             }),
           ],
         },
       ]);
       expect(imported[0]?.transactions[0]).not.toHaveProperty('category');
+      expect(
+        JSON.parse(store.get(receipt.eventId)!.parsed!).assumedFundingAccountId,
+      ).toBeUndefined();
       expect(store.get(receipt.eventId)).toMatchObject({
         status: 'imported',
         actual_transaction_id: 'actual-id',
       });
       expect(JSON.parse(store.get(receipt.eventId)!.parsed!)).toMatchObject({
         cardPaymentReceived: true,
-        assumedFundingAccountId: creditCardPaymentFundingAccount.id,
-        importTransferAccountId: creditCardPaymentFundingAccount.id,
+        importTransferAccountId: null,
       });
     },
   );
@@ -223,7 +252,7 @@ describe('credit-card repayment funding defaults', () => {
     expect(transferPayees).toEqual([]);
     expect(imported[0]?.transactions[0]).toMatchObject({
       amount: 8050,
-      payee_name: 'Bank transfer',
+      payee_name: '',
     });
   });
 
@@ -242,20 +271,17 @@ describe('credit-card repayment funding defaults', () => {
     expect(JSON.parse(store.get(receipt.eventId)!.parsed!).assumedFundingAccountId).toBeUndefined();
   });
 
-  it('rejects a funding default that points back to the receiving card', async () => {
+  it('ignores a legacy funding default that points back to the receiving card', async () => {
     const { store, imported, processor } = setup({
       creditCardPaymentFundingAccount: { id: 'credit-card-id', name: 'Credit Card' },
     });
     store.enqueue(receipt);
     await processor.tick();
-    expect(imported).toEqual([]);
-    expect(store.get(receipt.eventId)).toMatchObject({
-      status: 'queued',
-      error: 'Credit-card payment funding account must differ from the card account',
-    });
+    expect(imported[0]?.transactions[0]).toMatchObject({ amount: 8050, payee_name: '' });
+    expect(store.get(receipt.eventId)).toMatchObject({ status: 'imported' });
   });
 
-  it('keeps the assumed funding account across retries and checks Actual import errors', async () => {
+  it('keeps missing payer blank across retries and checks Actual import errors', async () => {
     const defaultAccount = funding();
     const errors = ['Actual rejected transfer'];
     const { store, imported, processor } = setup(
@@ -274,14 +300,18 @@ describe('credit-card repayment funding defaults', () => {
     store.update(receipt.eventId, 'queued', { nextAttemptAt: new Date().toISOString() });
     await processor.tick();
     expect(store.get(receipt.eventId)?.status).toBe('imported');
-    expect(imported[1]?.transactions[0]?.payee).toBe('transfer:alrajhi-checking-id');
+    expect(imported[1]?.transactions[0]?.payee).toBeUndefined();
+    expect(imported[1]?.transactions[0]?.payee_name).toBe('');
+    expect(imported[1]?.transactions[0]?.imported_id).toBe(
+      imported[0]?.transactions[0]?.imported_id,
+    );
   });
 
   it.each(['debit-first', 'receipt-first'])(
     'does not duplicate a linked repayment when both SMS sides arrive (%s)',
     async (order) => {
       const defaultAccount = funding();
-      const { store, imported, processor } = setup({
+      const { store, imported, linked, processor } = setup({
         creditCardPaymentFundingAccount: defaultAccount,
         accounts: config.accounts.map((account) =>
           account.key === 'credit-card'
@@ -312,8 +342,13 @@ describe('credit-card repayment funding defaults', () => {
             }
           : {
               account: 'credit-card-id',
-              transactions: [{ amount: 8050, payee: 'transfer:alrajhi-checking-id' }],
+              transactions: [expect.objectContaining({ amount: 8050, payee_name: '' })],
             },
+      );
+      expect(linked).toEqual(
+        order === 'receipt-first'
+          ? [{ transactionId: 'actual-id', targetAccountId: 'alrajhi-checking-id' }]
+          : [],
       );
     },
   );
@@ -335,7 +370,7 @@ describe('processor transfer routing', () => {
     expect(imported).toEqual([
       {
         account: 'payroll-id',
-        transactions: [expect.objectContaining({ amount: 2555977, payee_name: 'Bank transfer' })],
+        transactions: [expect.objectContaining({ amount: 2555977, payee_name: '' })],
       },
     ]);
   });
@@ -356,7 +391,7 @@ describe('processor transfer routing', () => {
     expect(imported).toEqual([
       {
         account: 'credit-card-id',
-        transactions: [expect.objectContaining({ amount: 77998, payee_name: 'Bank transfer' })],
+        transactions: [expect.objectContaining({ amount: 77998, payee_name: '' })],
       },
     ]);
   });
@@ -376,7 +411,7 @@ describe('processor transfer routing', () => {
     expect(imported).toHaveLength(1);
     expect(imported[0]?.account).toBe('credit-card-id');
     expect(imported[0]?.transactions).toEqual([
-      expect.objectContaining({ amount: 8050, payee_name: 'Bank transfer' }),
+      expect.objectContaining({ amount: 8050, payee_name: '' }),
     ]);
     expect(imported[0]?.transactions[0]).not.toHaveProperty('category');
     expect(store.enrichmentAttempts(id).at(-1)).toMatchObject({ status: 'not_applicable' });
@@ -408,7 +443,7 @@ describe('processor transfer routing', () => {
   it.each(['payment-first', 'credit-first'])(
     'imports each side of a SAB card top-up once (%s)',
     async (order) => {
-      const { store, imported, processor } = setup();
+      const { store, imported, linked, processor } = setup();
       const payment = {
         eventId: 'sab-card-top-up-payment',
         sender: 'SAB',
@@ -440,12 +475,8 @@ describe('processor transfer routing', () => {
           },
         ]);
       } else {
-        expect(imported).toHaveLength(2);
-        expect(imported[1]).toMatchObject({
-          account: 'payroll-id',
-          transactions: [expect.objectContaining({ amount: -23770, payee_name: 'Bank transfer' })],
-        });
-        expect(imported[1]?.transactions[0]?.payee).toBeUndefined();
+        expect(imported).toHaveLength(1);
+        expect(linked).toEqual([{ transactionId: 'actual-id', targetAccountId: 'payroll-id' }]);
         expect(imported[0]).toMatchObject({
           account: 'sab-credit-card-id',
           transactions: [expect.objectContaining({ amount: 23770 })],
@@ -641,7 +672,7 @@ describe('processor transfer routing', () => {
             'sab',
             '4101',
             'purchase',
-            '2026-08-22T10:05:00.000+03:00',
+            '2026-08-22T10:10:30.000+03:00',
             -2500,
             'Example Store',
             'main',
@@ -718,4 +749,219 @@ it('skips an unrelated nearest transfer candidate to find the real counterpart',
   expect(store.get('debit')?.status).toBe('imported');
   expect(imported).toHaveLength(count);
   expect(transferPayees).toEqual(['payroll-id']);
+});
+
+it('preserves the credit and imports its debit fee once when the receipt arrives first', async () => {
+  const { store, processor, imported, linked } = setup();
+  store.enqueue({
+    eventId: 'receipt',
+    sender: 'AlrajhiBank',
+    message: 'Incoming transfer To: 7404 Amount: SAR 100',
+    receivedAt,
+  });
+  await processor.tick();
+  store.enqueue({
+    eventId: 'debit',
+    sender: 'SAB',
+    message: outgoing + ' Fees: SAR 1',
+    receivedAt: '2026-08-22T10:10:35+03:00',
+  });
+  await processor.tick();
+  expect(store.get('debit')?.status).toBe('imported');
+  expect(linked).toEqual([{ transactionId: 'actual-id', targetAccountId: 'payroll-id' }]);
+  expect(imported).toHaveLength(2);
+  expect(imported[1]).toMatchObject({
+    account: 'payroll-id',
+    transactions: [{ amount: -100, payee_name: 'Bank Fees', category: 'fees' }],
+  });
+  expect(JSON.parse(store.get('receipt')!.parsed!).importTransferAccountId).toBe('payroll-id');
+});
+
+it.each(['deleted', 'moved', 'split', 'changed amount'])(
+  'requires review when an external counterpart was %s in Actual',
+  async (change) => {
+    const { store, processor, imported, linked, liveRows } = setup();
+    store.enqueue({
+      eventId: 'receipt',
+      sender: 'AlrajhiBank',
+      message: 'Incoming transfer To: 7404 Amount: SAR 100',
+      receivedAt,
+    });
+    await processor.tick();
+    const row = liveRows[0]!;
+    if (change === 'deleted') liveRows.length = 0;
+    if (change === 'moved') row.accountId = 'elsewhere';
+    if (change === 'split') row.isSplit = true;
+    if (change === 'changed amount') row.amount = 5000;
+    store.enqueue({ eventId: 'debit', sender: 'SAB', message: outgoing, receivedAt });
+    await processor.tick();
+    expect(store.get('debit')?.status).toBe('needs_review');
+    expect(linked).toEqual([]);
+    expect(imported).toHaveLength(1);
+  },
+);
+
+it('requires review when two unpaired receipts match one outgoing transfer', async () => {
+  const { store, processor, imported, linked } = setup();
+  for (const eventId of ['receipt-one', 'receipt-two']) {
+    store.enqueue({
+      eventId,
+      sender: 'AlrajhiBank',
+      message: 'Incoming transfer To: 7404 Amount: SAR 100',
+      receivedAt,
+    });
+    await processor.tick();
+  }
+  store.enqueue({ eventId: 'debit', sender: 'SAB', message: outgoing, receivedAt });
+  await processor.tick();
+  expect(store.get('debit')?.status).toBe('needs_review');
+  expect(linked).toEqual([]);
+  expect(imported).toHaveLength(2);
+});
+
+it('reuses a successfully linked receipt after a sync failure', async () => {
+  const { store, processor, imported, linked, actual } = setup();
+  store.enqueue({
+    eventId: 'receipt',
+    sender: 'AlrajhiBank',
+    message: 'Incoming transfer To: 7404 Amount: SAR 100',
+    receivedAt,
+  });
+  await processor.tick();
+  let failSync = true;
+  actual.sync = async () => {
+    if (failSync) throw new Error('Sync unavailable');
+  };
+  store.enqueue({ eventId: 'debit', sender: 'SAB', message: outgoing, receivedAt });
+  await processor.tick();
+  expect(store.get('debit')?.status).toBe('queued');
+  expect(
+    store.db.prepare('SELECT matched_event_id FROM transfers WHERE event_id=?').get('receipt'),
+  ).toEqual({ matched_event_id: null });
+  failSync = false;
+  store.update('debit', 'queued', { nextAttemptAt: new Date().toISOString() });
+  await processor.tick();
+  expect(store.get('debit')?.status).toBe('imported');
+  expect(linked).toHaveLength(1);
+  expect(imported).toHaveLength(1);
+  expect(
+    store.db.prepare('SELECT matched_event_id FROM transfers WHERE event_id=?').get('receipt'),
+  ).toEqual({ matched_event_id: 'debit' });
+});
+
+it('leaves an incoming biller receipt external when its payer is missing', async () => {
+  const { store, processor, imported, transferPayees } = setup();
+  store.enqueue({
+    eventId: 'external-income',
+    sender: 'SAB',
+    message: 'Transfer received To: 5202 Biller: 404 Amount: SAR 100',
+    receivedAt,
+  });
+  await processor.tick();
+  expect(transferPayees).toEqual([]);
+  expect(imported[0]?.transactions[0]).toMatchObject({ amount: 10000, payee_name: '' });
+});
+
+it('does not link a receipt that explicitly names another outside payer', async () => {
+  const { store, processor, imported, linked } = setup();
+  store.enqueue({
+    eventId: 'outside-receipt',
+    sender: 'AlrajhiBank',
+    message: 'Incoming transfer From: 9999 To: 7404 Amount: SAR 100',
+    receivedAt,
+  });
+  await processor.tick();
+  store.enqueue({ eventId: 'debit', sender: 'SAB', message: outgoing, receivedAt });
+  await processor.tick();
+  expect(linked).toEqual([]);
+  expect(imported).toHaveLength(2);
+  expect(imported[1]?.transactions[0]).toMatchObject({
+    amount: -10000,
+    payee: 'transfer:alrajhi-checking-id',
+  });
+  expect(
+    store.db
+      .prepare('SELECT matched_event_id FROM transfers WHERE event_id=?')
+      .get('outside-receipt'),
+  ).toEqual({ matched_event_id: null });
+});
+
+it('locates an idempotently imported receipt by its saved import ID', async () => {
+  const { store, processor, imported, linked } = setup();
+  store.enqueue({
+    eventId: 'receipt',
+    sender: 'AlrajhiBank',
+    message: 'Incoming transfer To: 7404 Amount: SAR 100',
+    receivedAt,
+  });
+  await processor.tick();
+  store.db.prepare('UPDATE events SET actual_transaction_id=NULL WHERE id=?').run('receipt');
+  store.enqueue({ eventId: 'debit', sender: 'SAB', message: outgoing, receivedAt });
+  await processor.tick();
+  expect(store.get('debit')?.status).toBe('imported');
+  expect(store.get('receipt')?.actual_transaction_id).toBe('actual-id');
+  expect(linked).toHaveLength(1);
+  expect(imported).toHaveLength(1);
+});
+
+it('requires review when the adapter cannot link the existing receipt', async () => {
+  const { store, processor, imported, actual } = setup();
+  delete actual.linkTransfer;
+  store.enqueue({
+    eventId: 'receipt',
+    sender: 'AlrajhiBank',
+    message: 'Incoming transfer To: 7404 Amount: SAR 100',
+    receivedAt,
+  });
+  await processor.tick();
+  store.enqueue({ eventId: 'debit', sender: 'SAB', message: outgoing, receivedAt });
+  await processor.tick();
+  expect(store.get('debit')?.status).toBe('needs_review');
+  expect(imported).toHaveLength(1);
+});
+
+describe('incoming messages with payer-only account references', () => {
+  const message = 'Incoming transfer From: Account **5202 Amount: SAR 10.00';
+  it('keeps the receiving account for review when the only suffix belongs to the payer', async () => {
+    const { store, processor, imported } = setup();
+    const { id } = store.enqueue({ sender: 'SAB', message, receivedAt });
+    await processor.tick();
+    expect(store.get(id)).toMatchObject({
+      status: 'needs_review',
+      parser_reason: 'unmapped_receiving_account',
+      attempts: 0,
+    });
+    expect(imported).toEqual([]);
+  });
+
+  it('keeps an explicit bank receiving route usable without treating the payer as receiver', async () => {
+    const { store, processor, imported } = setup({
+      accounts: [
+        {
+          id: 'receiver',
+          key: 'receiver',
+          name: 'Receiver',
+          match: { bank: 'sab', transactionKinds: ['transfer_in'] },
+        },
+      ],
+    });
+    const { id } = store.enqueue({ sender: 'SAB', message, receivedAt });
+    await processor.tick();
+    expect(store.get(id)?.status).toBe('imported');
+    expect(imported[0]).toMatchObject({
+      account: 'receiver',
+      transactions: [expect.objectContaining({ amount: 1000 })],
+    });
+  });
+});
+
+it('requires review when a previously linked transfer was removed in Actual', async () => {
+  const { store, processor, imported, liveRows } = setup();
+  store.enqueue({ eventId: 'debit', sender: 'SAB', message: outgoing, receivedAt });
+  await processor.tick();
+  liveRows.length = 0;
+  store.enqueue({ eventId: 'credit', sender: 'AlrajhiBank', message: incoming, receivedAt });
+  await processor.tick();
+  expect(store.get('credit')?.status).toBe('needs_review');
+  expect(imported).toHaveLength(1);
 });

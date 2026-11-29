@@ -52,6 +52,8 @@ export interface BankConfig {
 }
 
 export interface ParsedTransaction {
+  /** Actual account selected when the first import attempt started. */
+  importAccountId?: string;
   bank: Bank;
   kind: TxKind;
   accountAlias?: string;
@@ -77,6 +79,8 @@ export interface ParsedTransaction {
   /** Actual import outcome, retained so linked transfers never require a category. */
   importTransferAccountId?: string | null;
   importedFeeId?: string;
+  /** Persist before the first Actual call so retries retain their original import identity. */
+  importIds?: { main: string; principal: string; fee: string };
 }
 
 export interface AccountConfig {
@@ -177,6 +181,7 @@ export interface ActualAdapter {
   deleteTransactions?(transactionIds: string[]): Promise<void>;
   updatePayees?(transactionIds: string[], payeeName: string): Promise<void>;
   updateTransactions?(updates: ActualTransactionUpdate[]): Promise<void>;
+  linkTransfer?(transactionId: string, targetAccountId: string): Promise<void>;
   transferPayee(accountId: string): Promise<string>;
   importTransactions(accountId: string, transactions: ActualTransaction[]): Promise<ImportResult>;
 }
@@ -186,16 +191,33 @@ export interface AiSuggestion {
   confidence: number;
   reason: string;
 }
+export interface MerchantSearchResult {
+  status:
+    | 'success'
+    | 'empty'
+    | 'skipped'
+    | 'http_error'
+    | 'invalid_response'
+    | 'timeout'
+    | 'network_error';
+  query: string;
+  durationMs: number;
+  httpStatus?: number;
+  results?: { title: string; url: string; description: string }[];
+  error?: string;
+}
 export interface Enricher {
   enrich(input: {
     merchant: string;
     location?: Location;
     occurredAt: string;
     categories: { id: string; name: string }[];
+    /** Public search is for merchant descriptors, never personal transfer counterparties. */
+    lookupMerchant?: boolean;
   }): Promise<EnrichmentResult>;
 }
 
-export type EnrichmentResult =
+export type EnrichmentResult = (
   | {
       status: 'success';
       suggestion: AiSuggestion;
@@ -205,10 +227,17 @@ export type EnrichmentResult =
       response: unknown;
     }
   | {
-      status: 'http_error' | 'invalid_response' | 'timeout' | 'network_error' | 'disabled';
+      status:
+        | 'http_error'
+        | 'invalid_response'
+        | 'timeout'
+        | 'network_error'
+        | 'disabled'
+        | 'no_categories';
       model?: string;
       durationMs: number;
       httpStatus?: number;
       response?: unknown;
       error?: string;
-    };
+    }
+) & { merchantSearch?: MerchantSearchResult };

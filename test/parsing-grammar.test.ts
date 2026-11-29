@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { createExtractors, extractNumericReference } from '../src/parsing/extractors.js';
+import {
+  createExtractors,
+  extractNumericReference,
+  messageArrivalTime,
+} from '../src/parsing/extractors.js';
 import { parsing } from './fixtures/banks.js';
-const { extractDate, extractBiller, extractLabelledValue } = createExtractors(
-  parsing.shared.fields,
-);
+const { extractBiller, extractLabelledValue } = createExtractors(parsing.shared.fields);
 const transactionKindRules = parsing.shared.kinds;
 const fieldLabels = { from: 'from', to: 'to', iban: 'iban', beneficiary: 'beneficiary' } as const;
 
@@ -65,10 +67,10 @@ describe('shared SMS grammar', () => {
     expect(purchase).toBeUndefined();
   });
 
-  it.each(['26/8/22', '22/8/26', '22/8/2026'])(
-    'resolves ambiguous slash date %s without bank-specific input',
-    (value) => {
-      expect(extractDate(value, '2026-08-23T12:00:00+03:00')).toContain('2026-08-22');
-    },
-  );
+  it.each([
+    ['2026-08-22T21:01:12.345Z', '2026-08-23T00:01:12.345+03:00'],
+    ['2026-08-23T01:01:12.345+04:00', '2026-08-23T00:01:12.345+03:00'],
+  ])('keeps the receipt instant and its Riyadh calendar date for %s', (receivedAt, expected) => {
+    expect(messageArrivalTime(receivedAt)).toBe(expected);
+  });
 });

@@ -70,6 +70,17 @@ function saveRouting(f: ReturnType<typeof fixture>) {
 }
 
 describe('saved Actual connection lifecycle', () => {
+  it('restores category selections before account and fee setup is complete', async () => {
+    const f = fixture();
+    await f.connection.connect(credentials);
+    f.settings.set('routing', { ...f.settings.seed(f.config), eligibleCategoryIds: ['food'] });
+    await f.connection.shutdown();
+    await f.connection.initialize();
+    expect(f.connection.status()).toMatchObject({ connected: true, ready: false });
+    expect(f.config.accounts).toEqual([]);
+    expect(f.config.bankFeesCategoryId).toBe('');
+    expect(f.config.eligibleCategories).toEqual([{ id: 'food', name: 'Food' }]);
+  });
   it('encrypts connection credentials and restores connection and routing on restart', async () => {
     const f = fixture();
     expect(f.connection.status()).toMatchObject({
@@ -153,25 +164,28 @@ describe('saved Actual connection lifecycle', () => {
     expect(f.config.bankFeesCategoryId).toBe('');
     expect(f.connection.canProcess()).toBe(false);
   });
-  it('retains legacy funding defaults when saved web routing already exists', async () => {
-    const f = fixture();
-    saveRouting(f);
-    const connection = new ActualConnection(
-      f.settings,
-      f.config,
-      '/unused',
-      credentials,
-      {
-        accounts: [{ actualName: 'Current', match: { bank: 'sab', accountSuffixes: ['1234'] } }],
-        bankFeesCategory: 'Bank Fees',
-        creditCardPaymentFundingAccount: 'Current',
-      },
-      f.factory,
-    );
-    await connection.initialize();
-    expect(f.config.creditCardPaymentFundingAccount).toEqual({ id: 'checking', name: 'Current' });
-    expect(connection.canProcess()).toBe(true);
-  });
+  it.each([true, false])(
+    'accepts obsolete legacy funding defaults with saved routing %s',
+    async (savedRouting) => {
+      const f = fixture();
+      if (savedRouting) saveRouting(f);
+      const connection = new ActualConnection(
+        f.settings,
+        f.config,
+        '/unused',
+        credentials,
+        {
+          accounts: [{ actualName: 'Current', match: { bank: 'sab', accountSuffixes: ['1234'] } }],
+          bankFeesCategory: 'Bank Fees',
+          creditCardPaymentFundingAccount: 'Removed account',
+        },
+        f.factory,
+      );
+      await connection.initialize();
+      expect(f.config.creditCardPaymentFundingAccount).toBeUndefined();
+      expect(connection.canProcess()).toBe(true);
+    },
+  );
   it('prevents changing budgets after imports without disturbing the current connection', async () => {
     const f = fixture();
     await f.connection.connect(credentials);
@@ -188,4 +202,21 @@ describe('saved Actual connection lifecycle', () => {
     expect(f.adapter.shutdown).not.toHaveBeenCalled();
     expect(f.connection.canProcess()).toBe(true);
   });
+});
+
+it('forwards transfer linking to the active adapter and propagates failures', async () => {
+  const f = fixture();
+  const linkTransfer = vi.fn(async (_transactionId: string, _targetAccountId: string) => {});
+  f.adapter.linkTransfer = linkTransfer;
+  await f.connection.connect(credentials);
+  await f.connection.linkTransfer('receipt', 'checking');
+  expect(linkTransfer).toHaveBeenCalledWith('receipt', 'checking');
+  linkTransfer.mockRejectedValueOnce(new Error('Actual rejected transfer'));
+  await expect(f.connection.linkTransfer('receipt', 'checking')).rejects.toThrow(
+    'Actual rejected transfer',
+  );
+  delete f.adapter.linkTransfer;
+  await expect(f.connection.linkTransfer('receipt', 'checking')).rejects.toThrow(
+    'Actual transfer linking is unavailable',
+  );
 });

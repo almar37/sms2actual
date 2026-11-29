@@ -8,6 +8,8 @@ banks:
   - id: alrajhi
     templates:
       - alrajhi-local-transfer-out
+      - alrajhi-local-transfer-in
+      - alrajhi-own-transfer-in
       - alrajhi-own-transfer
       - alrajhi-online-purchase
       - alrajhi-compact-pos-purchase

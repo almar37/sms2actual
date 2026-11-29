@@ -10,7 +10,7 @@ describe('SMS parser fixture corpus', () => {
   });
 
   it('tracks the parser release represented by the corpus', () => {
-    expect(PARSER_REVISION).toBe(18);
+    expect(PARSER_REVISION).toBe(19);
   });
 });
 
@@ -106,7 +106,7 @@ describe('Al Rajhi compact online purchases', () => {
         feeCents: 0,
         balanceCents: 123456,
         payee: 'Amazon sa',
-        occurredAt: '2026-11-05T21:34:00.000+03:00',
+        occurredAt: '2026-11-05T21:34:29.264+03:00',
       },
     });
   });
@@ -225,7 +225,7 @@ describe('Al Rajhi compact Google Pay POS purchases', () => {
           principalCents: -1200,
           feeCents: 0,
           payee: 'Seven Gram',
-          occurredAt: '2026-11-10T23:17:00.000+03:00',
+          occurredAt: '2026-11-09T23:17:00.000+03:00',
         },
       });
     },
@@ -265,11 +265,19 @@ describe('Al Rajhi compact Google Pay POS purchases', () => {
     ['malformed card', sevenGramMessage.replace('2271', '2271abc')],
     ['missing merchant', sevenGramMessage.replace('لـSeven Gram', '')],
     ['empty merchant', sevenGramMessage.replace('Seven Gram', '')],
-    ['missing date', sevenGramMessage.replace('26/11/10 23:17', '')],
-    ['invalid date', sevenGramMessage.replace('26/11/10 23:17', '26/13/13 23:17')],
   ])('retains %s for review', (_name, sms) => {
     expect(parse(sms)).toEqual({ type: 'needs_review', reason: 'malformed_notification' });
   });
+
+  it.each(['', '26/13/13 23:17', '20/1/1 12:00'])(
+    'uses the message arrival timestamp when content date is %j',
+    (date) => {
+      expect(parse(sevenGramMessage.replace('26/11/10 23:17', date))).toMatchObject({
+        type: 'transaction',
+        transaction: { occurredAt: '2026-11-09T23:17:00.000+03:00' },
+      });
+    },
+  );
 
   it('keeps the format specific to the selected bank', () => {
     expect(parseSms(sevenGramMessage, sevenGramReceivedAt, banks, 'SAB', parsing)).toEqual({
@@ -303,8 +311,8 @@ describe('Al Rajhi compact credit-card payment receipts', () => {
         principalCents: 8050,
         feeCents: 0,
         transferCounterpartyAlias: undefined,
-        payee: 'Bank transfer',
-        occurredAt: '2026-11-05T21:56:00.000+03:00',
+        payee: '',
+        occurredAt: '2026-11-05T21:56:40.094+03:00',
       },
     });
   });
@@ -348,7 +356,7 @@ describe('reported Arabic refund and local transfer formats', () => {
           amountCents: -10029,
           feeCents: 29,
           payee: 'Example Recipient',
-          occurredAt: '2026-11-11T20:08:00.000+03:00',
+          occurredAt: '2026-11-11T20:10:00.000+03:00',
         },
       });
       expect(parse(refund.replaceAll('\n', separator))).toMatchObject({
@@ -404,4 +412,53 @@ describe('Arabic merchant field boundaries', () => {
       },
     });
   });
+});
+
+it.each([
+  ['حوالة محلية واردة بـ100 SR\nمن5202\nالى4101', '5202', ''],
+  ['حوالة محلية واردة بـ100 SR\nمن5202;Example Employer\nالى4101', '5202', 'Example Employer'],
+  ['حوالة محلية واردة بـ100 SR\nالى4101', undefined, ''],
+  ['حوالة محلية واردة بـ100 SR\nمن Example Employer\nالى4101', undefined, 'Example Employer'],
+])('extracts compact incoming payer evidence from %s', (message, payer, payee) => {
+  const result = parseSms(message, '2026-11-29T12:00:00+03:00', banks, 'AlRajhiBank', parsing);
+  expect(result).toMatchObject({
+    type: 'transaction',
+    transaction: { kind: 'transfer_in', accountAlias: '4101', amountCents: 10000, payee },
+  });
+  if (result.type === 'transaction')
+    expect(result.transaction.transferCounterpartyAlias).toBe(payer);
+});
+
+it('lets an explicit incoming marker classify an own-account transfer', () => {
+  const result = parseSms(
+    'حوالة بين حساباتك واردة مبلغ:SR 1 من:7900 الى:0131',
+    '2026-11-29T12:00:00+03:00',
+    banks,
+    'AlRajhiBank',
+    parsing,
+  );
+  expect(result).toMatchObject({
+    type: 'transaction',
+    transaction: {
+      kind: 'transfer_in',
+      accountAlias: '0131',
+      transferCounterpartyAlias: '7900',
+      amountCents: 100,
+    },
+  });
+});
+
+it('keeps a payer-only account suffix out of the incoming receiving account', () => {
+  const result = parseSms(
+    'Incoming transfer From: Account **5202 Amount: SAR 10.00',
+    '2026-11-29T12:00:00+03:00',
+    banks,
+    'SAB',
+    parsing,
+  );
+  expect(result.type).toBe('transaction');
+  if (result.type !== 'transaction') throw new Error('Expected a parsed incoming transfer');
+  expect(result.transaction.accountAlias).toBeUndefined();
+  expect(result.transaction.transferCounterpartyAlias).toBe('5202');
+  expect(result.transaction.payee).toBe('');
 });

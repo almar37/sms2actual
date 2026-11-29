@@ -437,9 +437,7 @@ try {
   });
   await page.getByRole('link', { name: 'SMS inbox', exact: true }).click();
   await page.getByRole('button', { name: transferMessage, exact: true }).click();
-  await expect(page.getByRole('combobox', { name: /^Counterparty account/ })).toHaveValue(
-    'savings',
-  );
+  await expect(page.getByRole('combobox', { name: /^Payee account/ })).toHaveValue('savings');
   await expect(page.getByRole('button', { name: /Save to Actual/ })).toBeDisabled();
   await page.keyboard.press('Escape');
   const repaymentRow = page.getByRole('row').filter({
@@ -456,7 +454,9 @@ try {
   await expect(transferReview.getByRole('combobox', { name: /^Action/ })).toHaveValue(
     'transfer_out',
   );
-  await expect(transferReview.getByRole('combobox', { name: /^Account/ })).toHaveValue('checking');
+  await expect(transferReview.getByRole('combobox', { name: /^Source account/ })).toHaveValue(
+    'checking',
+  );
   await expect(transferReview.getByRole('spinbutton', { name: /^Amount/ })).toHaveValue('200');
   await expect(transferReview.getByRole('spinbutton', { name: /^Fees/ })).toHaveValue('0.29');
   await expect(transferReview.getByRole('spinbutton', { name: /^Fees/ })).toBeEnabled();
@@ -469,12 +469,10 @@ try {
   const transferNotes = transferReview.getByRole('textbox', { name: /^Notes/ });
   await expect(transferNotes).toHaveValue('Reviewed in sms2actual');
   await transferNotes.fill('Water bill\nNovember 2026');
-  await transferReview
-    .getByRole('combobox', { name: /^Counterparty account/ })
-    .selectOption('savings');
+  await transferReview.getByRole('combobox', { name: /^Payee account/ }).selectOption('savings');
   await expect(transferCategory).toHaveCount(0);
   await expect(transferReview).toContainText('Fees use your Bank Fees category.');
-  await transferReview.getByRole('combobox', { name: /^Counterparty account/ }).selectOption('');
+  await transferReview.getByRole('combobox', { name: /^Payee account/ }).selectOption('');
   await expect(transferCategory).toHaveValue('food');
   await expect(transferReview).toContainText('Fees use the same category as this transaction.');
   await transferReview.getByRole('button', { name: /Approve & import/ }).click();
@@ -483,7 +481,9 @@ try {
   expect(reviewedWater.note).toBe('Water bill\nNovember 2026');
   expect(reviewedWater.explicitTransferAccountId).toBeNull();
   await page.getByRole('button', { name: reviewTransferMessage, exact: true }).click();
-  await expect(transferReview.getByRole('combobox', { name: /^Account/ })).toHaveValue('checking');
+  await expect(transferReview.getByRole('combobox', { name: /^Source account/ })).toHaveValue(
+    'checking',
+  );
   await expect(transferCategory).toHaveValue('food');
   await expect(transferNotes).toHaveValue('Water bill\nNovember 2026');
   await page.screenshot({
@@ -571,8 +571,8 @@ try {
   ).toHaveValue('١٢٣٤');
   await expect(suggestedTeaching.getByRole('textbox', { name: /^Fee/ })).toHaveValue('٠٫٢٩');
   await expect(suggestedTeaching.getByRole('textbox', { name: /^Balance/ })).toHaveValue('٩٠٠٠');
-  await expect(suggestedTeaching.getByRole('combobox', { name: /^Date format/ })).toHaveValue(
-    'd/M/yy H:mm',
+  await expect(suggestedTeaching.getByRole('textbox', { name: /^Date text/ })).toHaveValue(
+    '11/11/26 20:08',
   );
   await expect(suggestedTeaching).toContainText('Recognized values are filled in below.');
   expect(store.get(suggestedEvent.id)?.status).toBe('unsupported_format');
@@ -621,6 +621,21 @@ try {
   await page.getByRole('combobox', { name: /^Category/ }).selectOption('food');
   await page.getByRole('button', { name: 'Save merchant' }).click();
   await expect(page.getByRole('table')).toContainText('Coffee House');
+  const savedMerchant = store.merchants.find('COFFEE HOUSE')!;
+  const messagesBeforeMerchantDeletion = store.list({ limit: 100 }).length;
+  const actualBeforeMerchantDeletion = structuredClone(deletionRows);
+  await page.getByRole('button', { name: 'Delete Coffee House', exact: true }).click();
+  await page
+    .getByRole('dialog', { name: 'Delete merchant' })
+    .getByRole('button', { name: 'Delete merchant', exact: true })
+    .click();
+  await expect(page.getByRole('status')).toContainText('Merchant removed');
+  await expect(page.getByRole('table').getByText('Coffee House', { exact: true })).toHaveCount(0);
+  await page.reload();
+  await expect(page.getByRole('table').getByText('Coffee House', { exact: true })).toHaveCount(0);
+  expect(store.merchants.get(savedMerchant.id)).toBeUndefined();
+  expect(store.list({ limit: 100 }).length).toBe(messagesBeforeMerchantDeletion);
+  expect(deletionRows).toEqual(actualBeforeMerchantDeletion);
   await page.getByRole('link', { name: 'Message templates', exact: true }).click();
   await page.getByRole('button', { name: 'Create template', exact: true }).click();
   await page.getByLabel('SMS sender').fill('SAB');
@@ -629,22 +644,49 @@ try {
   await page
     .getByLabel('Message pattern')
     .fill('Purchase SAR {amount} at {merchant} card {suffix}');
+  await page.getByLabel('Flagged phrases').fill('Purchase\nCard purchase');
   await page.getByRole('combobox', { name: /^Bank/ }).selectOption('sab');
   await page.getByRole('combobox', { name: /^Category/ }).selectOption('food');
-  await page.getByRole('combobox', { name: /^Action/ }).selectOption('transfer_out');
+  await page.getByRole('combobox', { name: /^Message class/ }).selectOption('transfer_out');
   await expect(page.getByRole('combobox', { name: /^Category/ })).toHaveValue('food');
   await expect(page.getByRole('combobox', { name: /^Category/ })).toBeEnabled();
-  await page.getByRole('combobox', { name: /^Action/ }).selectOption('purchase');
+  await page.getByRole('combobox', { name: /^Message class/ }).selectOption('purchase');
   await page.getByRole('button', { name: 'Test this example' }).click();
   await expect(page.getByText('It matches. Your template is ready.')).toBeVisible();
   await page.getByRole('button', { name: 'Save template', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Everyday card purchase' })).toBeVisible();
-  await page.getByRole('link', { name: 'AI categorization', exact: true }).click();
+  await page.getByRole('button', { name: 'Create template', exact: true }).click();
+  await page.getByLabel('SMS sender').fill('SAB');
+  await page.getByLabel('Paste a reference message').fill('Monthly promotional offer');
+  await page.getByLabel('Template name').fill('Ignore promotions');
+  await page.getByRole('combobox', { name: /^Message class/ }).selectOption('ignored');
+  await page.getByLabel('Flagged phrases').fill('promotional offer\naccount reminder');
+  await expect(page.getByLabel('Message pattern')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Test this example' }).click();
+  await expect(page.getByText('It matches. This message will be ignored.')).toBeVisible();
+  await page.getByRole('button', { name: 'Save template', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Ignore promotions', exact: true })).toBeVisible();
+  await page
+    .getByRole('navigation', { name: 'Connections' })
+    .getByRole('link', { name: 'AI classifier', exact: true })
+    .click();
+  await expect(page.getByRole('heading', { name: 'AI categories', exact: true })).toBeVisible();
+  const aiCategories = page
+    .locator('section')
+    .filter({ has: page.getByRole('heading', { name: 'AI categories', exact: true }) });
+  await aiCategories.getByRole('button', { name: 'Clear selection', exact: true }).click();
+  await aiCategories.getByLabel('Groceries', { exact: true }).check();
+  await aiCategories.getByRole('button', { name: 'Save AI categories', exact: true }).click();
+  await expect(page.getByRole('status')).toContainText('AI classifier categories saved');
+  expect(config.eligibleCategories.map((c) => c.id)).toEqual(['groceries']);
+  await page.reload();
+  await expect(page.getByLabel('Groceries', { exact: true })).toBeChecked();
+  await expect(page.getByLabel('Shopping', { exact: true })).not.toBeChecked();
   await page.getByRole('combobox', { name: /^Provider/ }).selectOption('openai');
   await page.getByLabel(/^API key/).fill('isolated-key-not-a-real-secret');
   await page.getByRole('combobox', { name: /^Model ID/ }).fill('test-model');
-  await page.getByRole('button', { name: 'Save helper settings' }).click();
-  await expect(page.getByRole('status')).toContainText('AI settings saved');
+  await page.getByRole('button', { name: 'Save classifier settings' }).click();
+  await expect(page.getByRole('status')).toContainText('AI classifier settings saved');
   await page.getByRole('link', { name: 'Tasker connection', exact: true }).click();
   await expect(page.getByRole('combobox', { name: 'Start syncing from' })).toHaveValue('now');
   const saveCheckpoint = page.getByRole('button', { name: 'Save checkpoint', exact: true });
@@ -729,7 +771,7 @@ try {
       ['accounts', 'Accounts & cards.'],
       ['merchants', 'Your merchants.'],
       ['templates', 'Message templates.'],
-      ['ai', 'AI categorization.'],
+      ['ai', 'AI classifier.'],
       ['tasker', 'Tasker connection.'],
       ['settings', 'Workspace settings.'],
       ['sms', 'SMS inbox.'],
@@ -793,7 +835,7 @@ try {
   await expect(page.getByRole('status')).toContainText(`Cleared ${messagesBeforeReset} messages`);
   expect(store.list({ limit: 50 })).toEqual([]);
   expect(store.inboxCheckpoint()!.date).toBeGreaterThanOrEqual(resetStarted);
-  expect(settings.templates()).toHaveLength(2);
+  expect(settings.templates()).toHaveLength(3);
   expect(settings.ai().provider).toBe('openai');
   await page.getByRole('link', { name: 'SMS inbox', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Your inbox is ready.' })).toBeVisible();

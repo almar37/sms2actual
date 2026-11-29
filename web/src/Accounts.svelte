@@ -159,14 +159,6 @@
                   >{:else}<small
                     >An explicit credit limit in a matching SMS is detected automatically.</small
                   >{/if}</label
-              ><label
-                >Default repayment account<select bind:value={account.fundingAccountId}
-                  ><option value="">No default</option
-                  >{#each catalog.accounts.filter((a: any) => a.id !== account.id) as a (a.id)}<option
-                      value={a.id}>{a.name}</option
-                    >{/each}</select
-                ><small>The source account used when a repayment SMS does not name one.</small
-                ></label
               >
             </div>
           </div>{/if}

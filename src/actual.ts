@@ -3,6 +3,7 @@ import { currentBudgetDate } from './budget-date.js';
 import type { ActualAdapter, ActualTransaction, ActualTransactionUpdate } from './types.js';
 
 export class ActualApiAdapter implements ActualAdapter {
+  private runtime?: Awaited<ReturnType<(typeof import('@actual-app/api'))['init']>>;
   constructor(
     private options: {
       serverURL: string;
@@ -14,7 +15,7 @@ export class ActualApiAdapter implements ActualAdapter {
   ) {}
   async initialize() {
     const actual = await loadActualApi();
-    await actual.init({
+    this.runtime = await actual.init({
       serverURL: this.options.serverURL,
       password: this.options.password,
       dataDir: this.options.dataDir,
@@ -30,6 +31,7 @@ export class ActualApiAdapter implements ActualAdapter {
   async shutdown() {
     const actual = await loadActualApi();
     await actual.shutdown();
+    this.runtime = undefined;
   }
   async sync() {
     const actual = await loadActualApi();
@@ -98,6 +100,14 @@ export class ActualApiAdapter implements ActualAdapter {
       for (const id of new Set(transactionIds)) await actual.deleteTransaction(id);
     });
   }
+  private async writeTransactions(updates: { id: string; [field: string]: unknown }[]) {
+    if (!this.runtime) throw new Error('Actual SDK session is not initialized');
+    // SDK 26.9.0's public updateTransaction returns before its asynchronous
+    // transfer update completes. The session handler awaits the whole mutation.
+    await this.runtime.send('transactions-batch-update', {
+      updated: updates as any,
+    });
+  }
   async updatePayees(transactionIds: string[], payeeName: string) {
     if (!transactionIds.length) return;
     const actual = await loadActualApi();
@@ -105,45 +115,46 @@ export class ActualApiAdapter implements ActualAdapter {
     const payee =
       payees.find((p) => !p.transfer_acct && p.name === payeeName)?.id ??
       (await actual.createPayee({ name: payeeName }));
-    await actual.batchBudgetUpdates(async () => {
-      for (const id of transactionIds) await actual.updateTransaction(id, { payee });
-    });
+    await this.writeTransactions(transactionIds.map((id) => ({ id, payee })));
   }
   async updateTransactions(updates: ActualTransactionUpdate[]) {
     const actual = await loadActualApi();
     const payees = await actual.getPayees();
     // Resolve every payee before changing transactions. Never rename a shared payee.
-    const resolved: { update: ActualTransactionUpdate; payee: string }[] = [];
+    const resolved: { update: ActualTransactionUpdate; payee: string | null }[] = [];
     for (const update of updates) {
       let payee = update.transferAccountId
         ? payees.find((p) => p.transfer_acct === update.transferAccountId)?.id
         : payees.find((p) => !p.transfer_acct && p.name === update.payeeName)?.id;
       if (update.transferAccountId && !payee)
         throw new Error('Destination account has no Actual transfer payee');
-      if (!payee) {
+      if (!payee && update.payeeName.trim()) {
         payee = await actual.createPayee({ name: update.payeeName });
         payees.push({ id: payee, name: update.payeeName, transfer_acct: undefined });
       }
-      resolved.push({ update, payee });
+      resolved.push({ update, payee: payee ?? null });
     }
-    await actual.batchBudgetUpdates(async () => {
-      for (const { update, payee } of resolved) {
-        await actual.updateTransaction(update.id, {
-          account: update.accountId,
-          date: update.date,
-          amount: update.amount,
-          payee,
-          category: update.transferAccountId ? null : update.categoryId,
-          notes: update.notes,
-        } as any);
-      }
-    });
+    await this.writeTransactions(
+      resolved.map(({ update, payee }) => ({
+        id: update.id,
+        account: update.accountId,
+        date: update.date,
+        amount: update.amount,
+        payee,
+        category: update.transferAccountId ? null : update.categoryId,
+        notes: update.notes,
+      })),
+    );
   }
   async transferPayee(accountId: string) {
     const actual = await loadActualApi();
     const payee = (await actual.getPayees()).find((p) => p.transfer_acct === accountId);
     if (!payee) throw new Error(`No Actual transfer payee for account ${accountId}`);
     return payee.id;
+  }
+  async linkTransfer(transactionId: string, targetAccountId: string) {
+    const payee = await this.transferPayee(targetAccountId);
+    await this.writeTransactions([{ id: transactionId, payee, category: null }]);
   }
   async importTransactions(accountId: string, transactions: ActualTransaction[]) {
     const actual = await loadActualApi();

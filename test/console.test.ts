@@ -222,6 +222,23 @@ describe('web onboarding', () => {
     expect(connected.json()).toMatchObject({ connected: true, ready: false });
     expect(connected.body).not.toContain('actual-secret');
     expect(connected.body).not.toContain('budget-secret');
+    const categories = await app.inject({
+      method: 'PUT',
+      url: '/api/console/ai/categories',
+      headers,
+      payload: { categoryIds: ['food'] },
+    });
+    expect(categories.statusCode, categories.body).toBe(200);
+    const reconnect = await app.inject({
+      method: 'POST',
+      url: '/api/console/actual/reconnect',
+      headers,
+    });
+    expect(reconnect.statusCode, reconnect.body).toBe(200);
+    expect(reconnect.json()).toMatchObject({ connected: true, ready: false });
+    expect(
+      (await app.inject({ url: '/api/console/settings', headers })).json().settings,
+    ).toMatchObject({ accounts: [], bankFeesCategoryId: '', eligibleCategoryIds: ['food'] });
     await processor.tick();
     expect(store.get(id)?.status).toBe('queued');
     const saved = await app.inject({
@@ -802,6 +819,30 @@ describe('console access and APIs', () => {
     expect(summary.transactions).toHaveLength(2);
     await app.close();
   });
+  it('orders the inbox by arrival instant across backfills, UTC offsets, and purged payloads', async () => {
+    const { app, headers, store } = await server();
+    for (const [id, receivedAt, createdAt] of [
+      ['latest-arrival', '2026-11-05T00:00:00-04:00', '2026-11-05T04:00:00Z'],
+      ['earlier-offset', '2026-11-05T05:00:00+03:00', '2026-11-05T05:00:00Z'],
+      ['old-backfill', '2026-10-01T10:00:00Z', '2026-11-06T01:00:00Z'],
+      ['purged-payload', '2026-11-01T10:00:00Z', '2026-11-05T03:00:00Z'],
+    ] as const) {
+      store.enqueue({ eventId: id, sender: 'SAB', message: id, receivedAt });
+      store.db.prepare('UPDATE events SET created_at=? WHERE id=?').run(createdAt, id);
+    }
+    store.db.prepare('UPDATE events SET payload=NULL WHERE id=?').run('purged-payload');
+    const descending = ['latest-arrival', 'purged-payload', 'earlier-offset', 'old-backfill'];
+    for (const [query, expected] of [
+      ['', descending],
+      ['?sort=received_at&direction=asc', [...descending].reverse()],
+      ['?sort=created_at', ['old-backfill', 'earlier-offset', 'latest-arrival', 'purged-payload']],
+    ] as const) {
+      const response = await app.inject({ url: `/api/console/events${query}`, headers });
+      expect(response.statusCode, response.body).toBe(200);
+      expect(response.json().events.map((event: { id: string }) => event.id)).toEqual(expected);
+    }
+    await app.close();
+  });
   it('refreshes from Actual before reading balances and includes new transactions after Riyadh midnight', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-11-05T21:01:00Z'));
@@ -1108,6 +1149,7 @@ describe('console access and APIs', () => {
       url: '/api/console/merchants',
       headers,
       payload: {
+        id: store.merchants.find('coffee shop')!.id,
         identifiers: ['COFFEE SHOP'],
         payee: 'Coffee Shop',
         categoryId: 'food',
@@ -1302,6 +1344,7 @@ describe('reference templates and providers', () => {
       const helper = new ConfigurableEnricher(settings, undefined, fetchImpl);
       const result = await helper.enrich({
         merchant: 'COFFEE',
+        lookupMerchant: false,
         occurredAt: now,
         categories: [{ id: 'food', name: 'Food' }],
       });
@@ -1412,7 +1455,7 @@ describe('console financial safeguards', () => {
         cardPaymentReceived: true,
         assumedFundingAccountId: 'checking',
       },
-      target: 'checking',
+      target: null,
     },
     { fields: { kind: 'purchase', billPaymentIdentifier: '404' }, target: null },
   ])(
@@ -1497,7 +1540,7 @@ describe('console financial safeguards', () => {
           accountAlias: '2271',
           principalCents: -1200,
           payee: 'Seven Gram',
-          occurredAt: '2026-11-10T23:17:00.000+03:00',
+          occurredAt: '2026-11-09T23:17:00.000+03:00',
         },
       });
       expect(store.get(id)?.parsed).toBeNull();
@@ -2103,6 +2146,35 @@ it('reveals Tasker credentials only to an authenticated same-origin request', as
 });
 
 describe('merchant identifiers and preferred names', () => {
+  it('deletes a merchant locally, retains SMS evidence and keeps it removed on reload without contacting Actual', async () => {
+    const { app, headers, store, processor, actual } = await server();
+    const event = store.enqueue({
+      sender: 'SAB',
+      message: 'SAB purchase Card **1234 Amount SAR 25 at COFFEE-HOUSE on 2026-11-05 10:00',
+      receivedAt: now,
+    });
+    await processor.tick();
+    const original = store.get(event.id);
+    const merchant = store.merchants.find('COFFEE-HOUSE')!;
+    const sync = vi.spyOn(actual, 'sync');
+    const transactions = vi.spyOn(actual, 'transactions');
+    actual.deleteTransactions = vi.fn(async () => {});
+    actual.updatePayees = vi.fn(async () => {});
+    const url = '/api/console/merchants/' + merchant.id;
+    expect((await app.inject({ method: 'DELETE', url, headers: { origin } })).statusCode).toBe(401);
+    expect(store.merchants.get(merchant.id)).toBeDefined();
+    expect((await app.inject({ method: 'DELETE', url, headers })).statusCode).toBe(200);
+    expect(store.get(event.id)).toEqual(original);
+    expect((await app.inject({ url: '/api/console/merchants', headers })).json().merchants).toEqual(
+      [],
+    );
+    expect(sync).not.toHaveBeenCalled();
+    expect(transactions).not.toHaveBeenCalled();
+    expect(actual.deleteTransactions).not.toHaveBeenCalled();
+    expect(actual.updatePayees).not.toHaveBeenCalled();
+    expect((await app.inject({ method: 'DELETE', url, headers })).statusCode).toBe(404);
+    await app.close();
+  });
   it('keeps exact SMS identifiers, defaults the name, and applies a name without requiring a category', async () => {
     const { app, headers, store, processor, imports } = await server();
     const id = store.enqueue({
@@ -2863,5 +2935,186 @@ it('returns exact teaching suggestions for unknown wording without treating hint
     },
   });
   expect(imports).not.toHaveBeenCalled();
+  await app.close();
+});
+
+it('edits classifier categories without replacing account routing and validates expense categories', async () => {
+  const { app, headers, settings, config, actual, processor } = await server();
+  const before = settings.seed(config);
+  const originalAccounts = structuredClone(config.accounts);
+  const originalFees = config.bankFeesCategoryId;
+  const request = {
+    method: 'PUT' as const,
+    url: '/api/console/ai/categories',
+    payload: { categoryIds: ['food', 'food'] },
+  };
+  expect((await app.inject({ ...request, headers: { origin } })).statusCode).toBe(401);
+  const response = await app.inject({ ...request, headers });
+  expect(response.statusCode, response.body).toBe(200);
+  expect(settings.seed(config)).toEqual({ ...before, eligibleCategoryIds: ['food'] });
+  expect(config.accounts).toEqual(originalAccounts);
+  expect(config.bankFeesCategoryId).toBe(originalFees);
+  expect(config.eligibleCategories).toEqual([{ id: 'food', name: 'Food' }]);
+  actual.categories = async () => [
+    { id: 'food', name: 'Food' },
+    { id: 'income', name: 'Income', isIncome: true },
+    { id: 'hidden', name: 'Hidden', hidden: true },
+  ];
+  for (const id of ['income', 'hidden', 'missing']) {
+    expect(
+      (await app.inject({ ...request, headers, payload: { categoryIds: [id] } })).statusCode,
+    ).toBe(400);
+    expect(settings.seed(config).eligibleCategoryIds).toEqual(['food']);
+  }
+  vi.spyOn(processor, 'isBusy').mockReturnValue(true);
+  expect((await app.inject({ ...request, headers })).statusCode).toBe(409);
+  vi.spyOn(processor, 'isBusy').mockReturnValue(false);
+  expect((await app.inject({ ...request, headers, payload: { categoryIds: [] } })).statusCode).toBe(
+    200,
+  );
+  expect(settings.seed(config).eligibleCategoryIds).toEqual([]);
+  expect(config.eligibleCategories).toEqual([]);
+  await app.close();
+});
+
+it('reviews incoming transfers with an empty unknown payer while requiring a payee for purchases', async () => {
+  const { app, headers, store, processor, imports } = await server();
+  const event = store.enqueue({
+    sender: 'SAB',
+    message: 'Incoming transfer, unknown payer',
+    receivedAt: now,
+  });
+  store.update(event.id, 'needs_review');
+  const request = {
+    method: 'POST' as const,
+    url: '/api/console/events/' + event.id + '/action',
+    headers,
+    payload: {
+      kind: 'transfer_in',
+      accountId: 'checking',
+      amountCents: 50000,
+      payee: '',
+      occurredAt: now,
+    },
+  };
+  const response = await app.inject(request);
+  expect(response.statusCode, response.body).toBe(200);
+  expect(JSON.parse(store.get(event.id)!.parsed!)).toMatchObject({
+    kind: 'transfer_in',
+    payee: '',
+    explicitTransferAccountId: null,
+    amountCents: 50000,
+  });
+  await processor.tick();
+  const transaction = imports.mock.calls.at(-1)?.[1][0];
+  expect(transaction).toMatchObject({ amount: 50000 });
+  expect(transaction?.payee).toBeUndefined();
+  expect(transaction?.payee_name).toBe('');
+  const purchase = store.enqueue({
+    sender: 'SAB',
+    message: 'Purchase, unknown merchant',
+    receivedAt: now,
+  });
+  store.update(purchase.id, 'needs_review');
+  expect(
+    (
+      await app.inject({
+        ...request,
+        url: '/api/console/events/' + purchase.id + '/action',
+        payload: { ...request.payload, kind: 'purchase' },
+      })
+    ).statusCode,
+  ).toBe(400);
+  await app.close();
+});
+
+it('saves, previews, and processes phrase-only ignore templates through the same route', async () => {
+  const { app, headers, store, processor, imports } = await server();
+  const template = {
+    id: 'ignore-marketing',
+    name: 'Ignore promotions',
+    bank: 'sab',
+    kind: 'ignored',
+    flaggedStrings: ['Promotional offer', 'Balance reminder'],
+    enabled: true,
+  };
+  const saved = await app.inject({
+    method: 'PUT',
+    url: '/api/console/templates',
+    headers,
+    payload: template,
+  });
+  expect(saved.statusCode, saved.body).toBe(200);
+  const message = 'Purchase card 1234 Amount: SAR 25 at Coffee. Balance reminder';
+  const preview = await app.inject({
+    method: 'POST',
+    url: '/api/console/parse',
+    headers,
+    payload: { message, sender: 'SAB', receivedAt: now, template },
+  });
+  expect(preview.json()).toMatchObject({
+    type: 'ignored',
+    reason: 'flagged_string',
+    templateId: template.id,
+  });
+  const { id } = store.enqueue({ sender: 'SAB', message, receivedAt: now });
+  await processor.tick();
+  expect(store.get(id)).toMatchObject({ status: 'ignored', parser_reason: 'flagged_string' });
+  expect(imports).not.toHaveBeenCalled();
+  await app.close();
+});
+
+it('learns an ignored phrase from an unsupported message without transaction fields', async () => {
+  const { app, headers, store, processor, settings, imports } = await server();
+  const message = 'Your monthly account reminder';
+  const { id } = store.enqueue({ sender: 'SAB', message, receivedAt: now });
+  await processor.tick();
+  expect(store.get(id)?.status).toBe('unsupported_format');
+  const response = await app.inject({
+    method: 'POST',
+    url: `/api/console/events/${id}/learn`,
+    headers,
+    payload: {
+      name: 'Ignore reminders',
+      kind: 'ignored',
+      flaggedStrings: ['account reminder'],
+      selections: {},
+    },
+  });
+  expect(response.statusCode, response.body).toBe(200);
+  expect(settings.templates()[0]).toMatchObject({
+    kind: 'ignored',
+    pattern: '',
+    flaggedStrings: ['account reminder'],
+  });
+  await processor.tick();
+  expect(store.get(id)?.status).toBe('ignored');
+  expect(imports).not.toHaveBeenCalled();
+  await app.close();
+});
+
+it('keeps a uniquely flagged incoming class in review hints and leaves an absent payer empty', async () => {
+  const { app, headers, store, processor, settings } = await server();
+  const template = {
+    id: 'incoming-class',
+    name: 'Incoming',
+    bank: 'sab',
+    kind: 'transfer_in',
+    flaggedStrings: ['Funds arrived'],
+    pattern: '',
+    enabled: true,
+  };
+  settings.set('templates', [template]);
+  const message = 'Purchase card 5678 Funds arrived To: 1234 Beneficiary: Recipient';
+  const { id } = store.enqueue({ sender: 'SAB', message, receivedAt: now });
+  await processor.tick();
+  expect(store.get(id)?.status).toBe('unsupported_format');
+  const response = await app.inject({ url: `/api/console/events/${id}`, headers });
+  expect(response.statusCode).toBe(200);
+  expect(response.json().reviewDraft).toMatchObject({ kind: 'transfer_in', accountAlias: '1234' });
+  expect(response.json().reviewDraft.payee).toBeUndefined();
+  settings.set('templates', [template, { ...template, id: 'conflicting', kind: 'transfer_out' }]);
+  const ambiguous = await app.inject({ url: `/api/console/events/${id}`, headers });
+  expect(ambiguous.json().reviewDraft.kind).toBeUndefined();
   await app.close();
 });

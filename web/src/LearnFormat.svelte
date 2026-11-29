@@ -1,21 +1,22 @@
 <script lang="ts">
   import { untrack } from 'svelte';
-  import { DateTime } from 'luxon';
   import { api, actions } from './api.js';
   import {
     patternFromSelections,
     selectionError,
     selectionFields,
-    templateDateFormats,
-    type TemplateDateFormat,
     type TemplateSelections,
     type SelectionField,
   } from '../../src/template-selection.js';
-  let { event, catalog, onlearned }: { event: any; catalog: any; onlearned: () => void } = $props();
+  let {
+    event,
+    catalog,
+    onlearned,
+  }: { event: any; catalog: any; onlearned: (ignored: boolean) => void } = $props();
   let name = $state(''),
     kind = $state(untrack(() => event.reviewDraft?.kind ?? '')),
     categoryId = $state(''),
-    dateFormat = $state<TemplateDateFormat>('iso'),
+    flaggedText = $state(''),
     values = $state<TemplateSelections>(
       untrack(() => JSON.parse(JSON.stringify(event.reviewSelections ?? {}))),
     ),
@@ -23,21 +24,7 @@
     selectedText = $state<{ value: string; start: number } | null>(null),
     busy = $state(false),
     error = $state('');
-  dateFormat = untrack(() => {
-    const date = values.date?.value;
-    if (!date) return 'iso';
-    return (
-      (Object.keys(templateDateFormats) as TemplateDateFormat[]).find(
-        (format) =>
-          format !== 'iso' &&
-          DateTime.fromFormat(
-            date.replace(/[٠-٩]/gu, (d) => String(d.charCodeAt(0) - 1632)),
-            format,
-            { zone: 'Asia/Riyadh' },
-          ).toMillis() === DateTime.fromISO(event.reviewDraft?.occurredAt ?? '').toMillis(),
-      ) ?? 'iso'
-    );
-  });
+  const templateActions = [...actions, ['ignored', 'Ignore']] as const;
   const labels: Record<SelectionField, string> = {
     amount: 'Amount',
     merchant: 'Merchant identifier',
@@ -45,9 +32,10 @@
     balance: 'Balance',
     fee: 'Fee',
     to: 'Counterparty suffix',
-    date: 'Date and time',
+    date: 'Date text',
   };
   const draft = $derived.by(() => {
+    if (kind === 'ignored') return { pattern: '', error: '' };
     try {
       return { pattern: patternFromSelections(event.input.message, values), error: '' };
     } catch (e) {
@@ -83,10 +71,13 @@
         name,
         kind,
         categoryId: categoryId || undefined,
-        selections: values,
-        dateFormat,
+        flaggedStrings: flaggedText
+          .split('\n')
+          .map((phrase) => phrase.trim())
+          .filter(Boolean),
+        selections: kind === 'ignored' ? {} : values,
       });
-      onlearned();
+      onlearned(kind === 'ignored');
     } catch (e) {
       error = (e as Error).message;
     } finally {
@@ -132,61 +123,74 @@
       <label
         >Format action<select bind:value={kind} required
           ><option value="" disabled>Select action</option
-          >{#each actions as [value, label] (value)}<option {value}>{label}</option>{/each}</select
-        ></label
-      >
-      {#each selectionFields as key (key)}
-        {@const invalid = values[key]
-          ? selectionError(event.input.message, values[key]!)
-          : undefined}
-        <label
-          >{labels[key]}{key !== 'amount' &&
-          !(key === 'merchant' && ['purchase', 'refund'].includes(kind))
-            ? ' (optional)'
-            : ''}
-          <input
-            value={values[key]?.value ?? ''}
-            aria-invalid={Boolean(invalid)}
-            aria-describedby={invalid ? 'learn-error-' + key : undefined}
-            required={key === 'amount' ||
-              (key === 'merchant' && ['purchase', 'refund'].includes(kind))}
-            oninput={(e) => update(key, e.currentTarget.value)}
-          />
-          {#if invalid}<small id={'learn-error-' + key} class="error-text">{invalid}</small>{/if}
-        </label>
-      {/each}
-      {#if values.date?.value}<label class="full"
-          >Date format<select bind:value={dateFormat}
-            >{#each Object.entries(templateDateFormats) as [value, label] (value)}<option {value}
-                >{label}</option
-              >{/each}</select
-          ><small>Match the order used in the SMS. Arabic digits are supported.</small></label
-        >{/if}
-      <label class="full"
-        >Format category<select bind:value={categoryId}
-          ><option value="">Use merchant mapping / AI</option
-          >{#each catalog.categories as category (category.id)}<option value={category.id}
-              >{category.name}</option
+          >{#each templateActions as [value, label] (value)}<option {value}>{label}</option
             >{/each}</select
         ></label
       >
+      <label class="full"
+        >Flagged phrases<textarea
+          rows="3"
+          bind:value={flaggedText}
+          required={kind === 'ignored'}
+          placeholder="One phrase per line"></textarea><small
+          >Any phrase selects this message class before its fields are extracted.</small
+        ></label
+      >
+      {#if kind !== 'ignored'}{#each selectionFields as key (key)}
+          {@const invalid = values[key]
+            ? selectionError(event.input.message, values[key]!)
+            : undefined}
+          <label
+            >{labels[key]}{key !== 'amount' &&
+            !(key === 'merchant' && ['purchase', 'refund'].includes(kind))
+              ? ' (optional)'
+              : ''}
+            <input
+              value={values[key]?.value ?? ''}
+              aria-invalid={Boolean(invalid)}
+              aria-describedby={invalid ? 'learn-error-' + key : undefined}
+              required={key === 'amount' ||
+                (key === 'merchant' && ['purchase', 'refund'].includes(kind))}
+              oninput={(e) => update(key, e.currentTarget.value)}
+            />
+            {#if invalid}<small id={'learn-error-' + key} class="error-text">{invalid}</small>{/if}
+          </label>
+        {/each}
+        <label class="full"
+          >Format category<select bind:value={categoryId}
+            ><option value="">Use merchant mapping / AI</option
+            >{#each catalog.categories as category (category.id)}<option value={category.id}
+                >{category.name}</option
+              >{/each}</select
+          ></label
+        >{/if}
     </div>
     {#if pattern}<div class="parse-result">
         <strong>Future message pattern</strong>
         <pre dir="auto">{pattern}</pre>
       </div>{/if}
-    <p class="muted small">
-      Select the positive SAR amount. Leave the date empty to use the SMS received time. Select
-      every value that changes, including the balance, fees, and account suffix when present. Saving
-      validates the format and account route, then queues this SMS for import.
-    </p>
+    {#if kind !== 'ignored'}<p class="muted small">
+        Select the positive SAR amount. Transactions use the SMS arrival time. Select every value
+        that changes, including the balance, fees, and account suffix when present. Saving validates
+        the format and account route, then queues this SMS for import.
+      </p>{/if}
     {#if draft.error && values.amount?.value}<div class="error" role="alert">
         {draft.error}
       </div>{/if}
     {#if error}<div class="error" role="alert">{error}</div>{/if}
     <div class="form-actions">
-      <button class="primary" disabled={busy || !pattern || !kind || !name}
-        >{busy ? 'Validating…' : 'Learn format & import'}</button
+      <button
+        class="primary"
+        disabled={busy ||
+          (kind !== 'ignored' && !pattern) ||
+          (kind === 'ignored' && !flaggedText.trim()) ||
+          !kind ||
+          !name}
+        >{busy
+          ? 'Validating…'
+          : kind === 'ignored'
+            ? 'Learn ignore rule'
+            : 'Learn format & import'}</button
       >
     </div>
   </form>

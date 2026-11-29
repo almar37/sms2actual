@@ -20,7 +20,7 @@ describe('review suggestions', () => {
       accountAlias: '2271',
       principalCents: -1200,
       payee: 'Seven Gram',
-      occurredAt: '2026-11-10T23:17:00.000+03:00',
+      occurredAt: '2026-11-09T23:17:00.000+03:00',
     });
     const partial = extractReviewDraft(
       sevenGramMessage.replace('بـ12 SR', ''),
@@ -44,7 +44,7 @@ describe('review suggestions', () => {
       principalCents: -20000,
       feeCents: 29,
       payee: 'Ammar Shehari',
-      occurredAt: '2026-11-06T14:08:00.000+03:00',
+      occurredAt: '2026-11-06T14:10:00.000+03:00',
     });
   });
   it('recognizes incoming direction and Arabic digits', () => {

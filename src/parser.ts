@@ -6,6 +6,7 @@ import {
   extractDisplayName,
   extractNumericReference,
   normalizeMessage,
+  messageArrivalTime,
   normalizeText,
 } from './parsing/extractors.js';
 import { merchantReviewReason } from './merchant-identity.js';
@@ -14,9 +15,11 @@ import { resolveSmsSource } from './sms-source.js';
 export { normalizeText } from './parsing/extractors.js';
 
 /** Increment when a parser release should re-evaluate retained parser outcomes. */
-export const PARSER_REVISION = 18;
+export const PARSER_REVISION = 19;
 
 export type ParserReason =
+  | 'unmapped_receiving_account'
+  | 'flagged_string'
   | 'otp_or_login'
   | 'declined_or_insufficient_funds'
   | 'duplicate_fee_notification'
@@ -90,7 +93,8 @@ function accountReferences(text: string, kind: TxKind, e: ReturnType<typeof crea
   const accountAlias = outgoing
     ? (sourceAccountAlias ?? genericAlias)
     : incoming
-      ? (destinationAccountAlias ?? genericAlias)
+      ? (destinationAccountAlias ??
+        (genericAlias !== sourceAccountAlias ? genericAlias : undefined))
       : (sourceAccountAlias ?? genericAlias);
 
   // An explicit IBAN is a routing identifier, never a beneficiary name.
@@ -113,12 +117,17 @@ function accountReferences(text: string, kind: TxKind, e: ReturnType<typeof crea
   };
 }
 
+export function ignoredSmsReason(raw: string, config: ParserConfig): ParserReason | undefined {
+  return classify(normalizeText(normalizeMessage(raw)), config.shared.ignored);
+}
+
 export function parseSms(
   raw: string,
   receivedAt: string,
   banks: readonly BankConfig[],
   sender = '',
   config: ParserConfig,
+  kindOverride?: TxKind,
 ): ParseResult {
   const message = normalizeMessage(raw);
   const text = normalizeText(message);
@@ -131,7 +140,10 @@ export function parseSms(
   const { bank } = source;
 
   const templates = config.templates.filter(
-    (t) => banks.find((b) => b.id === bank)?.templates?.includes(t.id) && matches(text, t.match),
+    (t) =>
+      (!kindOverride || t.kind === kindOverride) &&
+      banks.find((b) => b.id === bank)?.templates?.includes(t.id) &&
+      matches(text, t.match),
   );
   if (templates.length > 1) return { type: 'needs_review', reason: 'ambiguous_template' };
   const template = templates[0];
@@ -142,9 +154,9 @@ export function parseSms(
     extractSarEquivalent,
     extractForeignAmount,
     extractMerchant,
-    extractDate,
   } = e;
   for (const field of template?.required ?? []) {
+    if (field === 'date') continue;
     const raw = field === 'merchant' ? e.extractMerchant(message) : e.value(text, field);
     const valid =
       field === 'foreign'
@@ -155,13 +167,11 @@ export function parseSms(
             ? e.isCashback(text)
             : ['total', 'principal', 'fee', 'balance', 'sarEquivalent'].includes(field)
               ? extractAmount(text, field) !== undefined
-              : field === 'date'
-                ? raw !== undefined && e.isValidDate(text)
-                : raw !== undefined && raw !== '';
+              : raw !== undefined && raw !== '';
     if (!valid) return { type: 'needs_review', reason: 'malformed_notification' };
   }
   const kindRule = config.shared.kinds.find((rule) => matches(text, rule.patterns));
-  const kind = template?.kind ?? kindRule?.value;
+  const kind = kindOverride ?? template?.kind ?? kindRule?.value;
   if (!kind) return { type: 'needs_review', reason: 'unrecognized_template' };
 
   const biller = extractBiller(text);
@@ -187,14 +197,18 @@ export function parseSms(
     return { type: 'needs_review', reason: 'malformed_notification' };
   const transferName =
     kind.includes('transfer') || kind === 'card_payment'
-      ? (extractDisplayName(references.beneficiaryValue) ??
-        extractDisplayName(references.outgoing ? references.toValue : references.fromValue))
+      ? references.incoming
+        ? extractDisplayName(references.fromValue)
+        : (extractDisplayName(references.beneficiaryValue) ??
+          extractDisplayName(references.toValue))
       : undefined;
   const payee =
     merchant ??
     transferName ??
     (kind.includes('transfer') || kind === 'card_payment'
-      ? 'Bank transfer'
+      ? kind === 'transfer_in'
+        ? ''
+        : 'Bank transfer'
       : kind === 'refund' && e.isCashback(text)
         ? 'Card cashback'
         : kind === 'withdrawal'
@@ -212,7 +226,7 @@ export function parseSms(
       principalCents: principal === undefined ? undefined : positive ? principal : -principal,
       feeCents: fee,
       payee,
-      occurredAt: extractDate(text, receivedAt),
+      occurredAt: messageArrivalTime(receivedAt),
       balanceCents: balance,
       foreign,
       note: `Parsed ${bank} ${kind}`,
@@ -230,6 +244,7 @@ export function extractReviewDraft(
   banks: readonly BankConfig[],
   sender: string,
   config: ParserConfig,
+  kindOverride?: TxKind | null,
 ): Partial<ParsedTransaction> {
   const message = normalizeMessage(raw);
   const text = normalizeText(message);
@@ -242,16 +257,23 @@ export function extractReviewDraft(
   const bank = source.type === 'supported' ? source.bank : undefined;
   const templates = config.templates.filter(
     (t) =>
-      bank && banks.find((b) => b.id === bank)?.templates?.includes(t.id) && matches(text, t.match),
+      kindOverride !== null &&
+      (!kindOverride || t.kind === kindOverride) &&
+      bank &&
+      banks.find((b) => b.id === bank)?.templates?.includes(t.id) &&
+      matches(text, t.match),
   );
   // Conflicting templates cannot safely supply template-specific hints.
   const template = templates.length === 1 ? templates[0] : undefined;
   const e = createExtractors({ ...config.shared.fields, ...template?.fields });
   const fallback = createExtractors({ ...config.shared.fields, ...config.shared.review?.fields });
   const kind =
-    template?.kind ??
-    classify(text, config.shared.kinds) ??
-    classify(text, config.shared.review?.kinds ?? []);
+    kindOverride === null
+      ? undefined
+      : (kindOverride ??
+        template?.kind ??
+        classify(text, config.shared.kinds) ??
+        classify(text, config.shared.review?.kinds ?? []));
   const references = accountReferences(text, kind ?? 'purchase', e);
   const reviewReferences = accountReferences(text, kind ?? 'purchase', fallback);
   const positive = ['refund', 'deposit', 'transfer_in'].includes(kind ?? '');
@@ -273,11 +295,14 @@ export function extractReviewDraft(
   const transfer = ['transfer_in', 'transfer_out', 'card_payment'].includes(kind ?? '');
   const payee = transfer
     ? (extractDisplayName(
-        references.beneficiaryValue ?? (positive ? references.fromValue : references.toValue),
+        kind === 'transfer_in'
+          ? references.fromValue
+          : (references.beneficiaryValue ?? references.toValue),
       ) ??
       extractDisplayName(
-        reviewReferences.beneficiaryValue ??
-          (positive ? reviewReferences.fromValue : reviewReferences.toValue),
+        kind === 'transfer_in'
+          ? reviewReferences.fromValue
+          : (reviewReferences.beneficiaryValue ?? reviewReferences.toValue),
       ))
     : (e.extractBiller(text).name ?? e.extractMerchant(message));
   return {
@@ -287,9 +312,7 @@ export function extractReviewDraft(
     principalCents: amount === undefined ? undefined : sign * amount,
     feeCents: safeMoney(fee),
     payee,
-    occurredAt: e.value(text, 'date')
-      ? e.extractDate(text, receivedAt)
-      : fallback.extractDate(text, receivedAt),
+    occurredAt: messageArrivalTime(receivedAt),
   };
 }
 
@@ -300,8 +323,9 @@ export function extractReviewSelections(
   banks: readonly BankConfig[],
   sender: string,
   config: ParserConfig,
+  kindOverride?: TxKind | null,
 ): TemplateSelections {
-  const draft = extractReviewDraft(raw, receivedAt, banks, sender, config);
+  const draft = extractReviewDraft(raw, receivedAt, banks, sender, config, kindOverride);
   if (!Object.keys(draft).length) return {};
   // Retain offsets while applying the parser's digit/whitespace normalization.
   // This preserves the exact Arabic digits, thousands separators and duplicate
@@ -324,6 +348,8 @@ export function extractReviewSelections(
   text = text.trimEnd();
   const templates = config.templates.filter(
     (template) =>
+      kindOverride !== null &&
+      (!kindOverride || template.kind === kindOverride) &&
       banks.find((bank) => bank.id === draft.bank)?.templates?.includes(template.id) &&
       matches(text, template.match),
   );

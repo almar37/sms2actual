@@ -33,7 +33,7 @@
     { id: 'accounts', label: 'Accounts & cards', icon: 'accounts' },
     { id: 'merchants', label: 'Merchants', icon: 'merchants' },
     { id: 'templates', label: 'Message templates', icon: 'templates' },
-    { id: 'ai', label: 'AI categorization', icon: 'ai' },
+    { id: 'ai', label: 'AI classifier', icon: 'ai' },
     { id: 'tasker', label: 'Tasker connection', icon: 'tasker' },
     { id: 'settings', label: 'Settings', icon: 'settings' },
   ];
@@ -206,7 +206,7 @@
       </div>
       <div class="nav-caption">WORKSPACE</div>
       <nav aria-label="Main navigation">
-        {#each navigation.slice(0, 6) as item (item.id)}<a
+        {#each navigation.slice(0, 5) as item (item.id)}<a
             href={'#' + item.id}
             class:active={page === item.id}
             onclick={() => navigate(item.id)}
@@ -217,7 +217,7 @@
       </nav>
       <div class="nav-caption connections-label">CONNECTIONS</div>
       <nav aria-label="Connections">
-        {#each navigation.slice(6) as item (item.id)}<a
+        {#each navigation.slice(5) as item (item.id)}<a
             href={'#' + item.id}
             class:active={page === item.id}
             onclick={() => navigate(item.id)}><Icon name={item.icon} /><span>{item.label}</span></a
@@ -273,7 +273,7 @@
             >
           </div>{/if}
         {#if catalog}
-          {#if catalog.connection && !catalog.connection.connected && !['settings', 'tasker'].includes(page)}
+          {#if catalog.connection && !catalog.connection.connected && !['settings', 'tasker', 'ai'].includes(page)}
             <div class="page-heading">
               <div>
                 <span class="eyebrow">LET’S CONNECT YOUR BUDGET</span>
@@ -306,7 +306,7 @@
             {:else if page === 'accounts'}<Accounts {catalog} {notify} refresh={refreshCatalog} />
             {:else if page === 'merchants'}<Merchants {catalog} {notify} />
             {:else if page === 'templates'}<Templates {catalog} {notify} />
-            {:else if page === 'ai'}<AiSettings {catalog} {notify} />
+            {:else if page === 'ai'}<AiSettings {catalog} {notify} refresh={refreshCatalog} />
             {:else}<Settings
                 {catalog}
                 {notify}

@@ -2,7 +2,6 @@ import { z } from 'zod';
 import { ActualApiAdapter } from './actual.js';
 import { reportActualCompatibility } from './actual-version.js';
 import { consoleSettingsSchema, type ConsoleConfig } from './console-config.js';
-import { resolveCreditCardPaymentFundingAccount } from './config.js';
 import type { ActualAdapter, AppConfigFile, ResolvedConfig } from './types.js';
 
 export const actualConnectionSchema = z
@@ -101,11 +100,6 @@ export class ActualConnection implements ActualAdapter {
         candidate.accounts(),
         candidate.categories(),
       ]);
-      if (this.legacy)
-        this.config.creditCardPaymentFundingAccount = resolveCreditCardPaymentFundingAccount(
-          accounts,
-          this.legacy.creditCardPaymentFundingAccount,
-        );
       let routing = this.settings.get('routing');
       if (!routing && this.legacy) {
         const file = this.legacy;
@@ -221,6 +215,11 @@ export class ActualConnection implements ActualAdapter {
     const adapter = this.adapter();
     if (!adapter.updateTransactions) throw new Error('Actual transaction editing is unavailable');
     return adapter.updateTransactions(...args);
+  }
+  async linkTransfer(transactionId: string, targetAccountId: string) {
+    const adapter = this.adapter();
+    if (!adapter.linkTransfer) throw new Error('Actual transfer linking is unavailable');
+    return adapter.linkTransfer(transactionId, targetAccountId);
   }
   transferPayee(id: string) {
     return this.adapter().transferPayee(id);

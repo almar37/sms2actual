@@ -1,8 +1,15 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { api, when } from './api.js';
   import Icon from './Icon.svelte';
-  let { catalog, notify }: { catalog: any; notify: (message: string) => void } = $props();
+  let {
+    catalog,
+    notify,
+    refresh,
+  }: { catalog: any; notify: (message: string) => void; refresh: () => Promise<void> } = $props();
+  let categoryIds = $state<string[]>(untrack(() => [...catalog.settings.eligibleCategoryIds])),
+    categoriesDirty = $state(false);
+  const expenseCategories = $derived(catalog.categories.filter((c: any) => !c.isIncome));
   let form = $state<any>({
       provider: 'disabled',
       model: '',
@@ -48,7 +55,7 @@
         'PUT',
       );
       form.apiKey = '';
-      notify('AI settings saved. The helper is ready.');
+      notify('AI classifier settings saved.');
       await load();
     } catch (e) {
       error = (e as Error).message;
@@ -83,6 +90,21 @@
       busy = false;
     }
   }
+  async function saveCategories() {
+    busy = true;
+    error = '';
+    try {
+      await api('/api/console/ai/categories', { categoryIds }, 'PUT');
+      await refresh();
+      categoryIds = [...catalog.settings.eligibleCategoryIds];
+      categoriesDirty = false;
+      notify('AI classifier categories saved.');
+    } catch (e) {
+      error = (e as Error).message;
+    } finally {
+      busy = false;
+    }
+  }
   onMount(() => {
     void load();
   });
@@ -91,8 +113,8 @@
 <div class="page-heading">
   <div>
     <span class="eyebrow">A HELPER, WITH YOUR RULES</span>
-    <h1>AI categorization<span class="green">.</span></h1>
-    <p>For unfamiliar merchants, a little context can go a long way.</p>
+    <h1>AI classifier<span class="green">.</span></h1>
+    <p>Identify unfamiliar merchants and choose a category from your budget.</p>
   </div>
   <span class="tag"><Icon name="ai" size={14} />Optional by design</span>
 </div>
@@ -106,7 +128,7 @@
       void api('/api/console/ai/logs')
         .then((d) => (logs = d.logs))
         .catch((e) => notify(e.message));
-    }}>Category support logs <span class="count">{logs.length}</span></button
+    }}>Classifier logs <span class="count">{logs.length}</span></button
   >
 </div>
 {#if error}<div class="error" role="alert">{error}</div>{/if}
@@ -114,7 +136,7 @@
     <section class="panel">
       <div class="panel-heading">
         <div>
-          <h2>Your categorization helper</h2>
+          <h2>Classifier connection</h2>
           <p>Existing merchant history always gets the first word.</p>
         </div>
         <Icon name="ai" />
@@ -176,7 +198,7 @@
           >{/if}
         <div class="form-actions">
           <button class="primary" disabled={busy || !loaded}
-            >{busy ? 'Saving…' : 'Save helper settings'}<Icon name="check" size={16} /></button
+            >{busy ? 'Saving…' : 'Save classifier settings'}<Icon name="check" size={16} /></button
           >
         </div>
       </form>
@@ -186,8 +208,8 @@
         <span class="tip-icon">✳</span>
         <h3>You’re still in charge.</h3>
         <p>
-          The helper only chooses from the categories you allow in Accounts & cards. Merchant
-          history comes first, so familiar names don’t need another AI request.
+          The classifier searches for the SMS merchant name online, identifies the business, and
+          chooses from your selected expense categories. Saved merchant history takes priority.
         </p>
         <div class="info-box">
           OpenAI and Claude use provider API keys and API billing. Enter the key from the provider’s
@@ -210,10 +232,11 @@
               placeholder="A merchant you want help with"
             /></label
           ><small class="muted"
-            >{catalog.settings.eligibleCategoryIds.length} eligible categories · This test does not import
-            a transaction.</small
-          ><button class="wide" disabled={busy || !merchant}
-            >Test helper<Icon name="ai" size={16} /></button
+            >{catalog.settings.eligibleCategoryIds.length} selected categories · Test results appear below.</small
+          ><button
+            class="wide"
+            disabled={busy || !merchant || !catalog.settings.eligibleCategoryIds.length}
+            >Test classifier<Icon name="ai" size={16} /></button
           >{#if result}<div class={result.status === 'success' ? 'success-box' : 'info-box'}>
               <strong>{result.status.replaceAll('_', ' ')}</strong>{#if result.suggestion}<p>
                   {result.suggestion.payee} → {catalog.categories.find(
@@ -224,17 +247,71 @@
                   >{Math.round(result.suggestion.confidence * 100)}% confidence · {result.suggestion
                     .reason}</small
                 >{:else}<p>
-                  {result.error ?? 'Enable and save a provider to use AI categorization.'}
+                  {result.error ?? 'Enable and save a provider to use the AI classifier.'}
                 </p>{/if}
             </div>{/if}
         </form>
       </section>
     </aside>
   </div>
+  <section class="panel">
+    <div class="panel-heading">
+      <div>
+        <h2>AI categories</h2>
+        <p>Select the expense categories the classifier can use.</p>
+      </div>
+      <span class="tag">{categoryIds.length} selected</span>
+    </div>
+    <div class="panel-body">
+      {#if !catalog.settings.eligibleCategoryIds.length}<div class="info-box">
+          Select and save at least one category to enable AI category suggestions.
+        </div>{/if}
+      <div class="subsection-heading">
+        <h3>Available categories</h3>
+        <div class="button-row">
+          <button
+            class="text-button"
+            disabled={busy}
+            onclick={() => {
+              categoryIds = expenseCategories.map((c: any) => c.id);
+              categoriesDirty = true;
+            }}>Select all</button
+          >
+          <button
+            class="text-button"
+            disabled={busy}
+            onclick={() => {
+              categoryIds = [];
+              categoriesDirty = true;
+            }}>Clear selection</button
+          >
+        </div>
+      </div>
+      <div class="category-grid">
+        {#each expenseCategories as category (category.id)}<label class="checkbox-label">
+            <input
+              type="checkbox"
+              value={category.id}
+              bind:group={categoryIds}
+              disabled={busy}
+              onchange={() => (categoriesDirty = true)}
+            />{category.name}
+          </label>{/each}
+      </div>
+      {#if !expenseCategories.length}<p class="muted">
+          Connect Actual and add expense categories to your budget to see them here.
+        </p>{/if}
+      <div class="form-actions">
+        <button class="primary" disabled={busy || !categoriesDirty} onclick={saveCategories}
+          >{busy ? 'Saving…' : 'Save AI categories'}</button
+        >
+      </div>
+    </div>
+  </section>
 {:else}<section class="panel">
     <div class="panel-heading">
       <div>
-        <h2>Category support logs</h2>
+        <h2>Classifier logs</h2>
         <p>The latest 100 decisions, including history hits, provider outcomes, and confidence.</p>
       </div>
     </div>

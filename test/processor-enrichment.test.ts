@@ -132,7 +132,10 @@ describe('processor enrichment', () => {
       const { store, imported, processor, id } = setup(suggestion);
       await processor.tick();
 
-      expect(imported[0]).toMatchObject({ payee_name: 'Example Store', category });
+      expect(imported[0]).toMatchObject({
+        payee_name: confidence >= 0.7 ? 'Sample Books' : 'Example Store',
+        category,
+      });
       expect(JSON.parse(store.get(id)!.suggestion!)).toEqual(suggestion);
       expect(JSON.parse(store.get(id)!.parsed!).importCategoryId).toBe(category ?? null);
     },
@@ -145,6 +148,55 @@ describe('processor enrichment', () => {
     expect(store.get(id)?.status).toBe('imported');
     expect(imported[0]).toMatchObject({ payee_name: 'Example Store', category: undefined });
     expect(store.enrichmentAttempts(id).at(-1)?.status).toBe('llm_network_error');
+  });
+
+  it('keeps a named outside payer while categorizing without public merchant lookup', async () => {
+    const { store, imported, enricher, processor, id } = setup({
+      payee: 'Different Business',
+      categoryId: 'shopping',
+      confidence: 0.99,
+      reason: 'guess',
+    });
+    store.db.prepare('UPDATE events SET payload=? WHERE id=?').run(
+      JSON.stringify({
+        sender: 'SAB',
+        message: 'transfer received From: Example Person To: 5202 Amount: SAR 50',
+        receivedAt: '2026-08-22T10:10:30+03:00',
+      }),
+      id,
+    );
+    await processor.tick();
+    expect(imported[0]).toMatchObject({
+      payee_name: 'Example Person',
+      category: 'shopping',
+      amount: 5000,
+    });
+    expect(enricher.enrich).toHaveBeenCalledWith(
+      expect.objectContaining({ merchant: 'Example Person', lookupMerchant: false }),
+    );
+    expect(store.merchants.find('Example Person')).toMatchObject({
+      payee: 'Example Person',
+      source: 'ai',
+    });
+    expect(JSON.parse(store.enrichmentAttempts(id).at(-1)!.details)).toMatchObject({
+      payeeApplied: false,
+      payeeReason: 'counterparty_name_preserved',
+      categoryApplied: true,
+    });
+  });
+
+  it('logs the merchant conflict that skipped a purchase classifier request', async () => {
+    const { store, imported, enricher, processor, id } = setup(null);
+    store.merchants.observe('Example Store');
+    store.merchants.flag('Example Store', 'Conflicting saved merchant names');
+    await processor.tick();
+    expect(imported[0]).toMatchObject({ payee_name: 'Example Store' });
+    expect(enricher.enrich).not.toHaveBeenCalled();
+    expect(store.enrichmentAttempts(id).at(-1)).toMatchObject({ status: 'not_applicable' });
+    expect(JSON.parse(store.enrichmentAttempts(id).at(-1)!.details)).toEqual({
+      kind: 'purchase',
+      reason: 'merchant_conflict',
+    });
   });
 
   it('uses a prior mapping without calling the LLM', async () => {
@@ -164,19 +216,23 @@ describe('processor enrichment', () => {
     expect(store.enrichmentAttempts(id).at(-1)?.status).toBe('history_hit');
   });
 
-  it('keeps a guessed identity out of imports and future history hits', async () => {
+  it('applies a confident merchant name with AI provenance and keeps independent history evidence', async () => {
     const { store, imported, actual, enricher, processor, id } = setup({
-      payee: 'Wrong merchant',
+      payee: 'Canonical merchant',
       categoryId: 'shopping',
       confidence: 0.99,
       reason: 'guess',
     });
     await processor.tick();
-    expect(imported[0]).toMatchObject({ payee_name: 'Example Store', category: 'shopping' });
+    expect(imported[0]).toMatchObject({ payee_name: 'Canonical merchant', category: 'shopping' });
     expect(store.mapping('account-id', 'example store')?.source).toBe('ai');
+    expect(store.merchants.find('Example Store')).toMatchObject({
+      payee: 'Canonical merchant',
+      source: 'ai',
+      name_confirmed: 0,
+    });
     expect(JSON.parse(store.enrichmentAttempts(id).at(-1)!.details)).toMatchObject({
-      payeeApplied: false,
-      payeeReason: 'unconfirmed_merchant_alias',
+      payeeApplied: true,
     });
     actual.categories = async () => [{ id: 'shopping', name: 'Shopping' }];
     actual.transactions = async () => [
@@ -186,7 +242,7 @@ describe('processor enrichment', () => {
         date: imported[0]!.date,
         importedId: imported[0]!.imported_id,
         importedPayee: 'Example Store',
-        payeeName: 'Example Store',
+        payeeName: 'Canonical merchant',
         categoryId: 'shopping',
       },
     ];

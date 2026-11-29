@@ -18,14 +18,16 @@ import {
   templateSchema,
   templateDateFormatSchema,
   compileMessageTemplate,
-  matchMessageTemplate,
   actionSchema,
+  templateActionSchema,
+  flaggedStringsSchema,
+  parseConfiguredSms,
 } from './console-config.js';
 import type { ConsoleAuth } from './console-auth.js';
 import { validateAccountRules } from './config.js';
 import { merchantKey } from './merchant-resolver.js';
 import { merchantReviewReason } from './merchant-identity.js';
-import { extractReviewDraft, extractReviewSelections, parseSms } from './parser.js';
+import { extractReviewDraft, extractReviewSelections } from './parser.js';
 import { resolveSmsSource } from './sms-source.js';
 import { resolveAccount, resolveTransferTarget } from './routing.js';
 import { generateTaskerProject } from './tasker-export.js';
@@ -212,12 +214,6 @@ export function registerConsole(
           a.match.hasBalance === undefined
         )
           throw new Error('Add an account or card suffix');
-        if (
-          a.fundingAccountId &&
-          (a.fundingAccountId === a.id ||
-            !accounts.some((current) => current.id === a.fundingAccountId))
-        )
-          throw new Error('Choose a different open account for repayments');
         if (a.type !== 'credit' && a.cards.some((c) => c.type === 'credit'))
           throw new Error('Credit cards must be linked to a credit card account');
       }
@@ -300,7 +296,7 @@ export function registerConsole(
             'failed',
           ])
           .default('all'),
-        sort: z.enum(['created_at', 'status', 'sender', 'received_at']).default('created_at'),
+        sort: z.enum(['created_at', 'status', 'sender', 'received_at']).default('received_at'),
         direction: z.enum(['asc', 'desc']).default('desc'),
         page: z.coerce.number().int().min(1).max(1000000).default(1),
       })
@@ -322,7 +318,8 @@ export function registerConsole(
       created_at: 'created_at',
       status: 'status',
       sender: "json_extract(payload,'$.sender')",
-      received_at: "json_extract(payload,'$.receivedAt')",
+      received_at:
+        "COALESCE(julianday(json_extract(payload,'$.receivedAt')),julianday(created_at))",
     }[q.sort];
     const total = (
       store.db.prepare(`SELECT COUNT(*) total FROM events ${clause}`).get(...params) as {
@@ -399,6 +396,17 @@ export function registerConsole(
       }
     }
     const input = readJson(event.payload) as SmsInput | null;
+    const classification =
+      input && ['needs_review', 'unsupported_format'].includes(event.status)
+        ? parseConfiguredSms(
+            input.message,
+            input.receivedAt,
+            options.config.banks,
+            input.sender ?? '',
+            options.config.parsing,
+            options.settings.templates(),
+          )
+        : undefined;
     const reviewDraft =
       ['needs_review', 'unsupported_format'].includes(event.status) && input
         ? extractReviewDraft(
@@ -407,6 +415,7 @@ export function registerConsole(
             options.config.banks,
             input.sender ?? '',
             options.config.parsing,
+            classification?.messageClass,
           )
         : null;
     const hints = tx ?? reviewDraft;
@@ -470,6 +479,7 @@ export function registerConsole(
               options.config.banks,
               input.sender ?? '',
               options.config.parsing,
+              classification?.messageClass,
             )
           : {},
       categoryNeedsAttention: actualState
@@ -583,14 +593,18 @@ export function registerConsole(
       accountId: z.string().min(1),
       amountCents: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
       feeCents: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).default(0),
-      payee: z.string().min(1).max(100),
+      payee: z.string().trim().max(100),
       categoryId: z.string().optional(),
       targetAccountId: z.string().optional(),
       occurredAt: z.string().datetime({ offset: true }),
       notes: z.string().max(4000).optional(),
       actualRevision: z.string().length(64).optional(),
     })
-    .strict();
+    .strict()
+    .refine((value) => value.kind === 'transfer_in' || Boolean(value.payee), {
+      message: 'Enter a payee',
+      path: ['payee'],
+    });
   app.post<{ Params: { id: string } }>('/api/console/events/:id/action', async (req, reply) => {
     const event = store.get(req.params.id);
     if (!event) return reply.code(404).send({ error: 'Message not found' });
@@ -612,7 +626,7 @@ export function registerConsole(
       (body.targetAccountId === body.accountId ||
         !(await options.actual.accounts()).some((a) => a.id === body.targetAccountId))
     )
-      return reply.code(400).send({ error: 'Choose a different destination account' });
+      return reply.code(400).send({ error: 'Choose a different counterparty account' });
     if (event.status === 'processing')
       return reply
         .code(409)
@@ -727,7 +741,8 @@ export function registerConsole(
     const body = z
       .object({
         name: z.string().trim().min(1).max(100),
-        kind: actionSchema,
+        kind: templateActionSchema,
+        flaggedStrings: flaggedStringsSchema.optional(),
         categoryId: z.string().optional(),
         dateFormat: templateDateFormatSchema.optional(),
         selections: z.record(
@@ -766,31 +781,53 @@ export function registerConsole(
         name: body.data.name,
         bank: source.bank,
         kind: body.data.kind,
-        pattern: patternFromSelections(input.message, selections),
+        pattern:
+          body.data.kind === 'ignored' ? '' : patternFromSelections(input.message, selections),
+        flaggedStrings: body.data.flaggedStrings,
         dateFormat: body.data.dateFormat,
         sample: input.message,
         sender: input.sender,
         categoryId: body.data.categoryId,
       });
-      const transaction = matchMessageTemplate(
-        template,
+      const parsed = parseConfiguredSms(
         input.message,
         input.receivedAt,
-        source.bank,
+        options.config.banks,
+        input.sender ?? '',
+        options.config.parsing,
+        [template],
+        true,
       );
-      if (!transaction) throw new Error('The selected fields do not safely match this SMS');
+      const transaction = parsed.type === 'transaction' ? parsed.transaction : undefined;
+      const ignored =
+        template.kind === 'ignored' &&
+        parsed.type === 'ignored' &&
+        parsed.templateId === template.id;
+      if (!transaction && !ignored)
+        throw new Error('The selected fields do not safely match this SMS');
       if (
+        transaction &&
         merchantReviewReason(transaction.payee) &&
         ['purchase', 'refund'].includes(transaction.kind)
       )
         throw new Error('Select only the merchant description, without dates or amounts');
-      if (!resolveAccount(options.config.accounts, transaction))
+      if (transaction && !resolveAccount(options.config.accounts, transaction))
         throw new Error(
           'Select the account/card suffix from the SMS and configure its account routing',
         );
-      const conflicting = options.settings
-        .templates()
-        .some((t) => matchMessageTemplate(t, input.message, input.receivedAt, source.bank));
+      const existing = parseConfiguredSms(
+        input.message,
+        input.receivedAt,
+        options.config.banks,
+        input.sender ?? '',
+        options.config.parsing,
+        options.settings.templates(),
+        true,
+      );
+      const conflicting =
+        !ignored &&
+        (Boolean(existing.templateId) ||
+          (existing.type === 'needs_review' && existing.reason === 'ambiguous_template'));
       if (conflicting)
         throw new Error('An active template already matches this SMS. Edit that template instead.');
       // Recheck after asynchronous validation; the event may have been approved in another tab.
@@ -826,6 +863,11 @@ export function registerConsole(
   app.get('/api/console/merchants', async () => {
     store.seedMerchantProfiles(options.config.accounts);
     return { merchants: store.merchants.list() };
+  });
+  app.delete<{ Params: { id: string } }>('/api/console/merchants/:id', async (req, reply) => {
+    if (!store.merchants.delete(req.params.id))
+      return reply.code(404).send({ error: 'Merchant changed or was removed. Refresh the list.' });
+    return { ok: true };
   });
   app.post('/api/console/merchants/recheck', async (_req, reply) => {
     if (processor.isBusy())
@@ -909,10 +951,17 @@ export function registerConsole(
   });
   app.get('/api/console/templates', async () => ({
     templates: options.settings.templates(),
-    grammar: options.config.parsing.shared.kinds.map((r) => ({
-      kind: r.value,
-      patterns: r.patterns.map((p) => p.source),
-    })),
+    grammar: [
+      ...options.config.parsing.shared.ignored.map((r) => ({
+        kind: 'ignored',
+        reason: r.value,
+        patterns: r.patterns.map((p) => p.source),
+      })),
+      ...options.config.parsing.shared.kinds.map((r) => ({
+        kind: r.value,
+        patterns: r.patterns.map((p) => p.source),
+      })),
+    ],
     bankTemplates: options.config.parsing.templates.map((t) => ({
       id: t.id,
       kind: t.kind,
@@ -932,7 +981,8 @@ export function registerConsole(
         throw new Error('Choose a supported bank');
       if (!(await validateCategory(body.data.categoryId)))
         throw new Error('Choose an existing category');
-      compileMessageTemplate(body.data.pattern);
+      if (body.data.kind !== 'ignored' && body.data.pattern)
+        compileMessageTemplate(body.data.pattern);
       options.settings.set('templates', [
         ...options.settings.templates().filter((t) => t.id !== body.data.id),
         body.data,
@@ -965,31 +1015,14 @@ export function registerConsole(
       return reply.code(400).send({ error: 'Enter a message, sender, and valid date' });
     const b = body.data;
     try {
-      const source = resolveSmsSource(b.sender, b.message, options.config.banks);
-      if (b.template) {
-        const transaction =
-          source.type !== 'unsupported'
-            ? matchMessageTemplate(b.template, b.message, b.receivedAt, source.bank)
-            : undefined;
-        return transaction
-          ? { type: 'transaction', transaction }
-          : { type: 'needs_review', reason: 'Template or bank sender does not match' };
-      }
-      const matching =
-        source.type !== 'unsupported'
-          ? options.settings
-              .templates()
-              .map((t) => matchMessageTemplate(t, b.message, b.receivedAt, source.bank))
-              .filter(Boolean)
-          : [];
-      if (matching.length > 1) return { type: 'needs_review', reason: 'ambiguous_template' };
-      if (matching[0]) return { type: 'transaction', transaction: matching[0] };
-      return parseSms(
+      return parseConfiguredSms(
         b.message,
         b.receivedAt,
         options.config.banks,
         b.sender,
         options.config.parsing,
+        b.template ? [b.template] : options.settings.templates(),
+        Boolean(b.template),
       );
     } catch (error) {
       return reply
@@ -1000,6 +1033,27 @@ export function registerConsole(
   app.get('/api/console/ai', async () => {
     const ai = options.settings.ai();
     return { ...ai, apiKey: undefined, hasKey: Boolean(ai.apiKey) };
+  });
+  app.put('/api/console/ai/categories', async (req, reply) => {
+    const body = z
+      .object({ categoryIds: z.array(z.string().min(1)).max(500) })
+      .strict()
+      .safeParse(req.body);
+    if (!body.success) return reply.code(400).send({ error: 'Choose existing expense categories' });
+    const categories = await options.actual.categories();
+    const ids = new Set(body.data.categoryIds);
+    if ([...ids].some((id) => !categories.some((c) => c.id === id && !c.hidden && !c.isIncome)))
+      return reply.code(400).send({ error: 'Choose existing expense categories' });
+    if (processor.isBusy?.())
+      return reply
+        .code(409)
+        .send({ error: 'A message is being processed. Save again in a moment.' });
+    options.settings.set('routing', {
+      ...options.settings.seed(options.config),
+      eligibleCategoryIds: [...ids],
+    });
+    options.config.eligibleCategories = categories.filter((c) => ids.has(c.id));
+    return { ok: true };
   });
   app.put('/api/console/ai', async (req, reply) => {
     const body = aiSettingsSchema.safeParse(req.body);

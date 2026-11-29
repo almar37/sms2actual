@@ -1,8 +1,11 @@
-import { DateTime } from 'luxon';
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import type { EventStore } from './db.js';
-import type { ResolvedConfig, TxKind } from './types.js';
+import type { BankConfig, ResolvedConfig, TxKind } from './types.js';
+import { ignoredSmsReason, parseSms, type ParseResult } from './parser.js';
+import type { ParserConfig } from './parsing/config.js';
+import { messageArrivalTime, normalizeMessage } from './parsing/extractors.js';
+import { resolveSmsSource } from './sms-source.js';
 import { templateDateFormats, type TemplateDateFormat } from './template-selection.js';
 export const templateDateFormatSchema = z.enum(
   Object.keys(templateDateFormats) as [TemplateDateFormat, ...TemplateDateFormat[]],
@@ -18,6 +21,19 @@ export const actionSchema = z.enum([
   'deposit',
   'fee',
 ]);
+export const templateActionSchema = z.union([actionSchema, z.literal('ignored')]);
+const normalizeFlaggedString = (value: string) =>
+  normalizeMessage(value).replace(/\s+/gu, ' ').toLocaleLowerCase();
+export const flaggedStringsSchema = z
+  .array(
+    z
+      .string()
+      .trim()
+      .min(1)
+      .max(300)
+      .refine((value) => Boolean(normalizeFlaggedString(value)), 'Enter a visible phrase'),
+  )
+  .max(50);
 const suffix = z.string().regex(/^\d{3,6}$/);
 export const consoleSettingsSchema = z
   .object({
@@ -56,7 +72,7 @@ export const consoleSettingsSchema = z
           .strict(),
       )
       .max(100),
-    bankFeesCategoryId: z.string().min(1),
+    bankFeesCategoryId: z.string(),
     eligibleCategoryIds: z.array(z.string().min(1)).max(500),
   })
   .strict();
@@ -75,15 +91,31 @@ export const templateSchema = z
     id: z.string().min(1).max(100),
     name: z.string().trim().min(1).max(100),
     bank: z.string().min(1),
-    kind: actionSchema,
-    pattern: z.string().trim().min(8).max(4000),
+    kind: templateActionSchema,
+    flaggedStrings: flaggedStringsSchema.optional(),
+    pattern: z.string().trim().max(4000).default(''),
     sample: z.string().max(4000).optional(),
     sender: z.string().max(100).optional(),
     categoryId: z.string().optional(),
     dateFormat: templateDateFormatSchema.optional(),
     enabled: z.boolean().default(true),
   })
-  .strict();
+  .strict()
+  .superRefine((template, context) => {
+    if (template.kind === 'ignored') {
+      if (!template.flaggedStrings?.length)
+        context.addIssue({
+          code: 'custom',
+          path: ['flaggedStrings'],
+          message: 'Add at least one phrase to ignore',
+        });
+    } else if (!template.pattern && !template.flaggedStrings?.length)
+      context.addIssue({
+        code: 'custom',
+        path: ['pattern'],
+        message: 'Add flagged phrases or an extraction pattern',
+      });
+  });
 export type MessageTemplate = z.infer<typeof templateSchema>;
 
 export class ConsoleConfig {
@@ -210,7 +242,7 @@ export function compileMessageTemplate(pattern: string) {
   if (/\}\s*\{/.test(pattern)) throw new Error('Separate fields with fixed wording or punctuation');
   const used = new Set<string>();
   let source = '';
-  for (const part of pattern.split(/(\{[a-z]+\})/g)) {
+  for (const part of normalizeMessage(pattern).split(/(\{[a-z]+\})/g)) {
     if (part.startsWith('{')) {
       const key = part.slice(1, -1);
       if (!fields[key] || used.has(key)) throw new Error(`Unknown or repeated field: ${part}`);
@@ -221,14 +253,29 @@ export function compileMessageTemplate(pattern: string) {
   if (!used.has('amount')) throw new Error('A template must include {amount}');
   return new RegExp(`^${source}$`, 'iu');
 }
+export function templateFlagMatches(template: MessageTemplate, message: string): boolean {
+  const text = normalizeFlaggedString(message);
+  return (template.flaggedStrings ?? []).some((phrase) => {
+    const normalized = normalizeFlaggedString(phrase);
+    return Boolean(normalized) && text.includes(normalized);
+  });
+}
+
 export function matchMessageTemplate(
   template: MessageTemplate,
   message: string,
   receivedAt: string,
   bank: string,
 ) {
-  if (!template.enabled || template.bank !== bank) return undefined;
-  const groups = compileMessageTemplate(template.pattern).exec(message.trim())?.groups;
+  if (
+    !template.enabled ||
+    template.bank !== bank ||
+    template.kind === 'ignored' ||
+    !template.pattern
+  )
+    return undefined;
+  if (template.flaggedStrings?.length && !templateFlagMatches(template, message)) return undefined;
+  const groups = compileMessageTemplate(template.pattern).exec(normalizeMessage(message))?.groups;
   if (!groups) return undefined;
   const cents = (value: string) =>
     Math.round(
@@ -247,16 +294,6 @@ export function matchMessageTemplate(
   const fee = groups.fee ? cents(groups.fee) : 0;
   if ((balance !== undefined && !Number.isSafeInteger(balance)) || !Number.isSafeInteger(fee))
     throw new Error('Invalid template balance or fee');
-  let occurredAt = receivedAt;
-  if (groups.date) {
-    const value = groups.date.trim().replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 1632));
-    const date =
-      !template.dateFormat || template.dateFormat === 'iso'
-        ? DateTime.fromISO(value.replace(' ', 'T'), { setZone: true, zone: 'Asia/Riyadh' })
-        : DateTime.fromFormat(value, template.dateFormat, { zone: 'Asia/Riyadh' });
-    if (!date.isValid) throw new Error('Template date does not match the selected date format');
-    occurredAt = date.toISO()!;
-  }
   return {
     bank,
     kind: template.kind as TxKind,
@@ -272,10 +309,70 @@ export function matchMessageTemplate(
         : -amount
       : undefined,
     feeCents: fee,
-    payee: groups.merchant ?? template.name,
-    occurredAt,
+    payee: groups.merchant ?? (template.kind === 'transfer_in' ? '' : template.name),
+    occurredAt: messageArrivalTime(receivedAt),
     balanceCents: balance,
     transferCounterpartyAlias: groups.to?.replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 1632)),
     note: `Template: ${template.name}`,
   };
+}
+
+/** Classify phrases before extracting fields, consistently for previews and queued messages. */
+export function parseConfiguredSms(
+  raw: string,
+  receivedAt: string,
+  banks: readonly BankConfig[],
+  sender: string,
+  config: ParserConfig,
+  templates: readonly MessageTemplate[],
+  requireTemplateMatch = false,
+): ParseResult & { templateCategory?: string; templateId?: string; messageClass?: TxKind | null } {
+  const ignored = ignoredSmsReason(raw, config);
+  if (ignored) return { type: 'ignored', reason: ignored };
+  const source = resolveSmsSource(sender, raw, banks);
+  if (source.type === 'unsupported')
+    return { type: source.disposition, reason: 'unsupported_sender' };
+  const active = templates.filter((template) => template.enabled && template.bank === source.bank);
+  const flagged = active.filter((template) => templateFlagMatches(template, raw));
+  const ignoredTemplate = flagged.find((template) => template.kind === 'ignored');
+  if (ignoredTemplate)
+    return { type: 'ignored', reason: 'flagged_string', templateId: ignoredTemplate.id };
+  if (new Set(flagged.map((template) => template.kind)).size > 1)
+    return { type: 'needs_review', reason: 'ambiguous_template', messageClass: null };
+  const candidates = flagged.length
+    ? flagged
+    : active.filter((template) => !template.flaggedStrings?.length && template.kind !== 'ignored');
+  const matched = candidates.flatMap((template) => {
+    if (template.kind === 'ignored') return [];
+    if (!template.pattern) {
+      const result = parseSms(raw, receivedAt, banks, sender, config, template.kind);
+      return [{ result, templateCategory: template.categoryId, templateId: template.id }];
+    }
+    const transaction = matchMessageTemplate(template, raw, receivedAt, source.bank);
+    return transaction
+      ? [
+          {
+            result: { type: 'transaction' as const, transaction },
+            templateCategory: template.categoryId,
+            templateId: template.id,
+          },
+        ]
+      : [];
+  });
+  if (matched.length > 1)
+    return { type: 'needs_review', reason: 'ambiguous_template', messageClass: null };
+  if (matched[0])
+    return {
+      ...matched[0].result,
+      templateCategory: matched[0].templateCategory,
+      templateId: matched[0].templateId,
+      messageClass: flagged[0]?.kind as TxKind | undefined,
+    };
+  if (flagged.length || requireTemplateMatch)
+    return {
+      type: 'needs_review',
+      reason: 'malformed_notification',
+      ...(flagged[0] ? { messageClass: flagged[0].kind as TxKind } : {}),
+    };
+  return parseSms(raw, receivedAt, banks, sender, config);
 }

@@ -2,6 +2,11 @@ import { DateTime } from 'luxon';
 import type { CompiledFields, Field } from './config.js';
 const arabicDigits = '٠١٢٣٤٥٦٧٨٩';
 
+/** The SMS inbox receipt time remains stable across retries and later imports. */
+export function messageArrivalTime(receivedAt: string): string {
+  return DateTime.fromISO(receivedAt).setZone('Asia/Riyadh').toISO()!;
+}
+
 /** Preserve merchant spelling and field boundaries; normalize transport escaping only. */
 export function normalizeMessage(value: string): string {
   return value
@@ -45,46 +50,10 @@ export function extractDisplayName(value?: string): string | undefined {
     .replace(/(?:\*|x)+\d+/giu, '')
     .replace(/\d+/gu, '')
     .replace(/\s+/gu, ' ')
-    .replace(/^[-:–— ]+|[-:–— ]+$/gu, '')
+    .replace(/^[-:;؛–— ]+|[-:;؛–— ]+$/gu, '')
     .trim();
   if (/^(?:account|acct|a\/c|card|حساب|الحساب|بطاقة)$/iu.test(name)) return;
   return /[A-Za-z\u0600-\u06ff]/u.test(name) ? name : undefined;
-}
-
-function decodeDate(text: string, receivedAt: string): string {
-  const iso = text.match(/(20\d\d[-/]\d{1,2}[-/]\d{1,2}(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?)/)?.[1];
-  if (iso) {
-    const normalized = iso.replaceAll('/', '-').replace('T', ' ');
-    const format = iso.includes(':')
-      ? iso.match(/:\d{2}:\d{2}$/u)
-        ? 'yyyy-M-d H:mm:ss'
-        : 'yyyy-M-d H:mm'
-      : 'yyyy-M-d';
-    const date = DateTime.fromFormat(normalized, format, { zone: 'Asia/Riyadh' });
-    if (date.isValid) return date.toISO()!;
-  }
-
-  const slash = text.match(/(\d{1,2}\/\d{1,2}\/\d{1,4}(?:\s+\d{1,2}:\d{2})?)/)?.[1];
-  if (slash) {
-    const fullYear = slash.split(/\s/u, 1)[0]!.split('/').at(-1)?.length === 4;
-    const formats = fullYear
-      ? [slash.includes(':') ? 'd/M/yyyy H:mm' : 'd/M/yyyy']
-      : slash.includes(':')
-        ? ['d/M/yy H:mm', 'yy/M/d H:mm']
-        : ['d/M/yy', 'yy/M/d'];
-    const received = DateTime.fromISO(receivedAt).setZone('Asia/Riyadh');
-    const closest = formats
-      .map((format) => DateTime.fromFormat(slash, format, { zone: 'Asia/Riyadh' }))
-      .filter((date) => date.isValid)
-      .sort(
-        (left, right) =>
-          Math.abs(left.toMillis() - received.toMillis()) -
-          Math.abs(right.toMillis() - received.toMillis()),
-      )[0];
-    if (closest) return closest.toISO()!;
-  }
-
-  return DateTime.fromISO(receivedAt).setZone('Asia/Riyadh').toISO()!;
 }
 
 export function createExtractors(fields: CompiledFields) {
@@ -111,9 +80,6 @@ export function createExtractors(fields: CompiledFields) {
       identifier: extractNumericReference(value(text, 'biller')),
       name: extractDisplayName(value(text, 'biller')),
     }),
-    isValidDate: (text: string) => decodeDate(value(text, 'date') ?? '', 'invalid') != null,
-    extractDate: (text: string, receivedAt: string) =>
-      decodeDate(value(text, 'date') ?? '', receivedAt),
     extractForeignAmount: (text: string) => {
       const match = groups(text, 'foreign');
       if (!match) return;

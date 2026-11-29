@@ -93,7 +93,8 @@ export class MerchantCatalog {
     this.db.transaction(() => {
       const p = input.priority ?? priority[input.source];
       const trusted = input.source === 'local' || input.source === 'actual';
-      const payee = trusted && !merchantReviewReason(input.payee) ? input.payee : input.identifier;
+      const named = input.source !== 'sms' && !merchantReviewReason(input.payee);
+      const payee = named ? input.payee : input.identifier;
       const owner = this.find(input.identifier);
       const allowNameMerge =
         trusted && (!owner || p >= owner.name_priority || nameKey(owner.payee) === nameKey(payee));
@@ -112,7 +113,7 @@ export class MerchantCatalog {
         payee,
         category_id: input.categoryId ?? null,
         source: input.source,
-        name_priority: trusted ? p : 0,
+        name_priority: named ? p : 0,
         category_priority: input.categoryId ? p : -1,
         name_choices: JSON.stringify([payee]),
         category_choices: JSON.stringify(input.categoryId ? [input.categoryId] : []),
@@ -164,7 +165,7 @@ export class MerchantCatalog {
         category_choices: JSON.stringify(categories),
         category_id: categoryConflict ? null : (categories[0] ?? null),
         name_confirmed: Number(
-          namePriority > 0 &&
+          namePriority >= 2 &&
             !nameConflict &&
             (!reason ||
               reason === 'Conflicting saved categories — choose a shared category' ||
@@ -291,6 +292,19 @@ export class MerchantCatalog {
           .run(merchantKey(identifier), target, identifier);
       }
       return this.get(target)!;
+    })();
+  }
+  delete(id: string): boolean {
+    return this.db.transaction(() => {
+      const merchant = this.get(id);
+      if (!merchant) return false;
+      const suppress = this.db.prepare(
+        'INSERT OR IGNORE INTO suppressed_merchant_identifiers(merchant_key) VALUES(?)',
+      );
+      for (const identifier of merchant.identifiers) suppress.run(merchantKey(identifier));
+      this.db.prepare('DELETE FROM merchant_identifiers WHERE merchant_id=?').run(id);
+      this.db.prepare('DELETE FROM merchants WHERE id=?').run(id);
+      return true;
     })();
   }
   flag(identifier: string, reason: string) {

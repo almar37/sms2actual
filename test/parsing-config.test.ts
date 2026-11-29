@@ -71,8 +71,8 @@ describe('configurable message templates', () => {
     const a = parse('Special purchase Paid 10', config);
     for (let i = 0; i < 10; i++) expect(parse('Special purchase Paid 10', config)).toEqual(a);
   });
-  it('validates required dates and foreign amounts', () => {
-    for (const field of ['date', 'foreign']) {
+  it('validates required foreign amounts', () => {
+    for (const field of ['foreign']) {
       const t = {
         ...template(),
         required: [field],

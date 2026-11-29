@@ -6,8 +6,8 @@ import {
   messageImportIds,
   planMessageDeletion,
 } from '../src/message-delete.js';
-import { readMessageActual } from '../src/message-sync.js';
-import { stableId } from '../src/transaction-id.js';
+import { readMessageActual, restoreDeletedMessage } from '../src/message-sync.js';
+import { importIds, stableId } from '../src/transaction-id.js';
 import type {
   ActualAdapter,
   HistoricalTransaction,
@@ -189,7 +189,7 @@ describe('SMS deletion', () => {
     ).rejects.toThrow(/still contains/);
     expect(f.store.get(f.id)).toBeDefined();
   });
-  it('preserves counterpart links when only one transfer SMS is deleted, then can delete the pair and its fee', async () => {
+  it('restores counterpart links after one transfer SMS is deleted, then can delete the pair and its fee', async () => {
     const f = fixture(29);
     f.tx.importedFeeId = 'fee';
     f.store.update(f.id, 'imported', { parsed: f.tx });
@@ -225,6 +225,31 @@ describe('SMS deletion', () => {
     expect(
       (await readMessageActual(f.actual, f.store, f.config, f.store.get(other.id)!)).principal.id,
     ).toBe('opposite');
+    const arrival = '2026-11-11T10:00:00+03:00';
+    f.store.enqueue({ ...f.input, receivedAt: arrival });
+    const restored = { ...f.tx, occurredAt: arrival, importIds: importIds(f.tx, 'checking') };
+    expect(
+      await restoreDeletedMessage(
+        f.actual,
+        f.store,
+        f.store.get(f.id)!,
+        restored,
+        f.config.accounts[0]!,
+      ),
+    ).toBe(true);
+    expect(f.store.get(f.id)).toMatchObject({
+      status: 'imported',
+      actual_transaction_id: 'principal',
+    });
+    expect(
+      f.store.db.prepare('SELECT event_id,matched_event_id FROM transfers ORDER BY event_id').all(),
+    ).toEqual(
+      [
+        { event_id: f.id, matched_event_id: other.id },
+        { event_id: other.id, matched_event_id: f.id },
+      ].sort((left, right) => left.event_id.localeCompare(right.event_id)),
+    );
+    expect(restored.importCategoryId).toBeUndefined();
     const plan = await planMessageDeletion(f.actual, f.store, f.config, f.store.get(other.id)!);
     expect(plan.linkedTransfer).toBe(true);
     expect(plan.transactionIds).toEqual(['fee', 'opposite', 'principal']);

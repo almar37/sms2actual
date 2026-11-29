@@ -52,12 +52,13 @@ describe('learning literal SMS fields', () => {
   });
 });
 
-describe('dates captured from literal SMS text', () => {
+describe('message arrival dates in literal SMS templates', () => {
   it.each([
-    ['٥/١١/٢٦ ١٤:٣٠', 'd/M/yy H:mm', '2026-11-05T14:30:00.000+03:00'],
-    ['26/11/5 14:30', 'yy/M/d H:mm', '2026-11-05T14:30:00.000+03:00'],
-    ['2026-11-05T14:30:00+03:00', 'iso', '2026-11-05T14:30:00.000+03:00'],
-  ] as const)('parses %s using the selected format', async (date, dateFormat, expected) => {
+    ['٥/١١/٢٦ ١٤:٣٠', 'd/M/yy H:mm'],
+    ['26/11/5 14:30', 'yy/M/d H:mm'],
+    ['2026-11-05T14:30:00+03:00', 'iso'],
+    ['31/2/26', 'd/M/yy'],
+  ] as const)('retains arrival time when the content contains %s', async (date, dateFormat) => {
     const { matchMessageTemplate } = await import('../src/console-config.js');
     const tx = matchMessageTemplate(
       {
@@ -70,28 +71,9 @@ describe('dates captured from literal SMS text', () => {
         enabled: true,
       },
       `Paid 25 at ${date}`,
-      '2026-11-05T15:00:00+03:00',
+      '2026-11-05T12:00:12.345Z',
       'sab',
     );
-    expect(tx?.occurredAt).toBe(expected);
-  });
-  it('rejects an invalid calendar date instead of falling back to the received date', async () => {
-    const { matchMessageTemplate } = await import('../src/console-config.js');
-    expect(() =>
-      matchMessageTemplate(
-        {
-          id: 'invalid-date',
-          name: 'Receipt',
-          bank: 'sab',
-          kind: 'purchase',
-          pattern: 'Paid {amount} at {date}',
-          dateFormat: 'd/M/yy',
-          enabled: true,
-        },
-        'Paid 25 at 31/2/26',
-        '2026-11-05T15:00:00+03:00',
-        'sab',
-      ),
-    ).toThrow(/date format/);
+    expect(tx?.occurredAt).toBe('2026-11-05T15:00:12.345+03:00');
   });
 });

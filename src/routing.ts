@@ -78,16 +78,9 @@ export function resolveTransferTarget(
         key: tx.explicitTransferAccountId,
       }
     );
-  if (tx.billPaymentIdentifier)
+  if (tx.billPaymentIdentifier && tx.kind !== 'transfer_in')
     return resolveBillPaymentAccount(accounts, tx.billPaymentIdentifier);
   if (tx.transferCounterpartyAlias)
     return resolveTransferAccount(accounts, tx.transferCounterpartyAlias);
-  if (tx.kind === 'transfer_in' && tx.cardPaymentReceived && tx.assumedFundingAccountId)
-    return (
-      accounts.find((account) => account.id === tx.assumedFundingAccountId) ?? {
-        key: tx.assumedFundingAccountId,
-        id: tx.assumedFundingAccountId,
-      }
-    );
   return undefined;
 }

@@ -75,6 +75,56 @@ describe('shared merchants', () => {
     expect(s.merchants.list()).toHaveLength(1);
     expect(s.merchants.find('POS-ONE')?.id).toBe(two.id);
   });
+  it('keeps deleted merchants removed through history refresh, restart and SMS reset until explicitly restored', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'sms-merchant-deletion-'));
+    const path = join(directory, 'events.sqlite');
+    let s = new EventStore(path);
+    try {
+      const merchant = s.merchants.save(undefined, 'Cafe', ['CAFE-POS', 'CAFE CARD'], 'food');
+      s.putMapping({
+        account_id: 'checking',
+        merchant_key: 'cafe pos',
+        payee: 'Cafe',
+        category_id: 'food',
+        source: 'actual',
+        source_ref: 'historic-cafe',
+        decision_at: at,
+      });
+      expect(s.merchants.delete(merchant.id)).toBe(true);
+      expect(s.merchants.delete(merchant.id)).toBe(false);
+      s.close();
+      s = new EventStore(path);
+      s.merchants.observe('CAFE-POS');
+      s.merchants.resetHistory();
+      s.rebuildMerchantMappings();
+      s.resetSmsData();
+      expect(s.merchants.list()).toEqual([]);
+      s.merchants.record({
+        identifier: 'CAFE CARD',
+        payee: 'Cafe',
+        categoryId: 'food',
+        source: 'actual',
+        at,
+      });
+      expect(s.merchants.list()).toEqual([]);
+      const restored = s.merchants.save(undefined, 'Cafe', ['CAFE-POS', 'CAFE CARD'], 'food');
+      expect(s.merchants.find('CAFE-POS')?.id).toBe(restored.id);
+      expect(s.merchants.find('CAFE CARD')?.id).toBe(restored.id);
+    } finally {
+      s.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+  it('rolls deletion back if the merchant cannot be removed', () => {
+    const s = memory();
+    const merchant = s.merchants.save(undefined, 'Cafe', ['CAFE-POS'], 'food');
+    s.db.exec(
+      "CREATE TRIGGER fail_merchant_delete BEFORE DELETE ON merchants BEGIN SELECT RAISE(ABORT,'simulated deletion failure'); END",
+    );
+    expect(() => s.merchants.delete(merchant.id)).toThrow(/simulated deletion failure/);
+    expect(s.merchants.get(merchant.id)).toEqual(merchant);
+    expect(s.db.prepare('SELECT * FROM suppressed_merchant_identifiers').all()).toEqual([]);
+  });
   it('never groups unrelated identifiers using an unconfirmed AI payee guess', () => {
     const s = memory();
     for (const merchant_key of ['unrelated one', 'unrelated two'])

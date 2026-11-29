@@ -6,6 +6,7 @@ import type {
   HistoricalTransaction,
   ParsedTransaction,
   ResolvedConfig,
+  ResolvedAccount,
   TxKind,
 } from './types.js';
 import { stableId } from './transaction-id.js';
@@ -85,6 +86,87 @@ export async function readMessageActualSnapshot(
     )
   ).flat();
   return { accounts, rows };
+}
+
+/** Reattach retained ledger entries when a locally deleted SMS is submitted again. */
+export async function restoreDeletedMessage(
+  actual: ActualAdapter,
+  store: EventStore,
+  event: StoredEvent,
+  tx: ParsedTransaction,
+  account: ResolvedAccount,
+): Promise<boolean> {
+  const principalId = store.deletedLink(event.id);
+  const archivedImports = store.deletedImportIds(event.id);
+  const archivedIds = store.deletedTransactionIds(event.id);
+  if (!principalId && !archivedImports.length && !archivedIds.length) return false;
+  const { rows } = await readMessageActualSnapshot(actual);
+  const retained = rows.filter(
+    (row) =>
+      row.id === principalId ||
+      archivedIds.includes(row.id) ||
+      (row.importedId !== undefined && archivedImports.includes(row.importedId)),
+  );
+  if (!retained.length) return false;
+  const direct = retained.find((row) => row.id === principalId);
+  const expectedAmount =
+    tx.principalCents ??
+    (isTransfer(tx.kind) && tx.amountCents !== null && tx.amountCents < 0
+      ? tx.amountCents + tx.feeCents
+      : tx.amountCents);
+  const candidates = retained.filter(
+    (row) => row.accountId === account.id && row.amount === expectedAmount,
+  );
+  const principal =
+    direct?.accountId === account.id
+      ? direct
+      : (rows.find((row) => row.id === direct?.transferId && row.accountId === account.id) ??
+        (candidates.length === 1 ? candidates[0] : undefined));
+  if (!principal)
+    throw new Error('Retained Actual entries cannot be linked unambiguously to the restored SMS');
+  const fees = retained.filter(
+    (row) =>
+      row.id !== principal.id &&
+      row.id !== principal.transferId &&
+      row.accountId === account.id &&
+      row.amount === -tx.feeCents,
+  );
+  const combinedFee =
+    tx.feeCents && principal.amount === tx.amountCents && principal.amount !== tx.principalCents;
+  if (fees.length > 1 || (tx.feeCents && !fees.length && !combinedFee))
+    throw new Error('The retained Actual fee must be resolved before restoring this SMS');
+  const fee = tx.feeCents ? fees[0] : undefined;
+  if (tx.importIds) {
+    if (principal.importedId) {
+      tx.importIds.main = principal.importedId;
+      tx.importIds.principal = principal.importedId;
+    }
+    if (fee?.importedId) tx.importIds.fee = fee.importedId;
+  }
+  tx.importedFeeId = fee?.id;
+  tx.importCategoryId = principal.transferAccountId ? undefined : (principal.categoryId ?? null);
+  tx.importTransferAccountId = principal.transferAccountId ?? null;
+  store.db.transaction(() => {
+    if (isTransfer(tx.kind)) {
+      const pairs = store.db
+        .prepare(
+          'SELECT t.event_id FROM transfers t JOIN events e ON e.id=t.event_id WHERE t.event_id<>? AND (t.matched_event_id=? OR e.actual_transaction_id=?)',
+        )
+        .all(event.id, event.id, principal.transferId ?? '') as { event_id: string }[];
+      if (pairs.length > 1)
+        throw new Error('Multiple transfer messages reference the retained Actual entry');
+      store.recordTransfer(
+        event.id,
+        account.key,
+        tx.transferCounterpartyAlias,
+        expectedAmount ?? 0,
+        tx.occurredAt,
+        pairs[0]?.event_id,
+      );
+    }
+    store.update(event.id, 'imported', { parsed: tx, actualTransactionId: principal.id });
+  })();
+  return true;
 }
 
 /** Match only recorded transaction IDs or deterministic import IDs, never merchant/amount guesses. */

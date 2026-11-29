@@ -1,23 +1,25 @@
-import { matchMessageTemplate, type ConsoleConfig } from './console-config.js';
+import { parseConfiguredSms, type ConsoleConfig } from './console-config.js';
 import { resolveSmsSource } from './sms-source.js';
-import { stableId } from './transaction-id.js';
+import { importIds, stableId } from './transaction-id.js';
 import { DateTime } from 'luxon';
 import type {
   ActualAdapter,
   Enricher,
   ParsedTransaction,
   ResolvedConfig,
+  ResolvedAccount,
   SmsInput,
   AiSuggestion,
   ActualTransaction,
 } from './types.js';
 import { EventStore, type StoredEvent } from './db.js';
-import { PARSER_REVISION, parseSms } from './parser.js';
-import { resolveAccount, resolveTransferTarget } from './routing.js';
+import { PARSER_REVISION } from './parser.js';
+import { resolveAccount, resolveTransferAccount, resolveTransferTarget } from './routing.js';
 import { MerchantResolver, merchantKey } from './merchant-resolver.js';
 import { transactionNotes } from './transaction-notes.js';
 import { merchantReviewReason } from './merchant-identity.js';
 import { recheckMerchants } from './merchant-recheck.js';
+import { restoreDeletedMessage } from './message-sync.js';
 
 const retryMs = [60_000, 300_000, 1_800_000, 7_200_000];
 // Historical imports used the parsed SMS suffix. Keep that stable whenever a
@@ -142,13 +144,17 @@ export class Processor {
   }
   private async process(event: StoredEvent) {
     const input = JSON.parse(event.payload!) as SmsInput;
-    this.observeCreditLimit(input, event.id);
-    let result = parseSms(
+    const previous = event.parsed ? (JSON.parse(event.parsed) as ParsedTransaction) : undefined;
+    // Parsed data is persisted immediately before import, including a worker
+    // interrupted before its first attempt counter or Actual ID was saved.
+    const pendingImport = previous;
+    let result = parseConfiguredSms(
       input.message,
       input.receivedAt,
       this.config.banks,
-      input.sender,
+      input.sender ?? '',
       this.config.parsing,
+      this.consoleConfig?.templates() ?? [],
     );
     const manualRow = this.store.db
       .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='console_overrides'")
@@ -165,28 +171,10 @@ export class Processor {
           merchant?: string;
         })
       : undefined;
-    let templateCategory: string | undefined;
+    const templateCategory = manual ? undefined : result.templateCategory;
     if (manual) result = { type: 'transaction', transaction: manual.transaction };
-    else if (
-      this.consoleConfig &&
-      !(result.type === 'ignored' && result.reason !== 'unsupported_sender')
-    ) {
-      const source = resolveSmsSource(input.sender ?? '', input.message, this.config.banks);
-      if (source.type !== 'unsupported') {
-        const templates = this.consoleConfig
-          .templates()
-          .map((t) => ({
-            template: t,
-            transaction: matchMessageTemplate(t, input.message, input.receivedAt, source.bank),
-          }))
-          .filter((t) => t.transaction);
-        if (templates.length > 1) result = { type: 'needs_review', reason: 'ambiguous_template' };
-        else if (templates[0]?.transaction) {
-          result = { type: 'transaction', transaction: templates[0].transaction };
-          templateCategory = templates[0].template.categoryId;
-        }
-      }
-    }
+    else if (pendingImport) result = { type: 'transaction', transaction: pendingImport };
+    if (result.type !== 'ignored') this.observeCreditLimit(input, event.id);
     if (result.type === 'ignored' || result.type === 'needs_review') {
       this.store.recordEnrichment(event.id, 'not_applicable', {
         reason: result.type,
@@ -206,28 +194,37 @@ export class Processor {
       return;
     }
     const tx = result.transaction;
-    const account = manual
-      ? this.config.accounts.find((a) => a.id === manual.accountId)
-      : resolveAccount(this.config.accounts, tx);
+    const awaitingReceiver =
+      !manual &&
+      !pendingImport?.importAccountId &&
+      tx.kind === 'transfer_in' &&
+      !tx.accountAlias &&
+      Boolean(tx.transferCounterpartyAlias);
+    let account: ResolvedAccount | undefined;
+    try {
+      account = manual
+        ? this.config.accounts.find((a) => a.id === manual.accountId)
+        : pendingImport?.importAccountId
+          ? this.config.accounts.find((a) => a.id === pendingImport.importAccountId)
+          : resolveAccount(this.config.accounts, tx);
+    } catch (error) {
+      if (!awaitingReceiver) throw error;
+    }
+    if (!account && awaitingReceiver) {
+      this.store.recordEnrichment(event.id, 'not_applicable', {
+        reason: 'unmapped_receiving_account',
+      });
+      this.store.update(event.id, 'needs_review', {
+        parserReason: 'unmapped_receiving_account',
+        parserRevision: PARSER_REVISION,
+      });
+      return;
+    }
     if (!account)
       throw new Error(
         `Unmapped account route: ${tx.bank}${tx.accountAlias ? ` suffix ${tx.accountAlias}` : ''}`,
       );
-    if (
-      tx.kind === 'transfer_in' &&
-      tx.cardPaymentReceived &&
-      !tx.transferCounterpartyAlias &&
-      !tx.billPaymentIdentifier
-    ) {
-      const previous = event.parsed ? (JSON.parse(event.parsed) as ParsedTransaction) : undefined;
-      // Preserve the first decision across retries, including no default.
-      const fundingId = previous
-        ? previous.assumedFundingAccountId
-        : (account.fundingAccountId ?? this.config.creditCardPaymentFundingAccount?.id);
-      if (fundingId === account.id)
-        throw new Error('Credit-card payment funding account must differ from the card account');
-      if (fundingId) tx.assumedFundingAccountId = fundingId;
-    }
+    delete tx.assumedFundingAccountId;
     let review = false;
     if (tx.balanceCents !== undefined) {
       if (tx.amountCents === null && tx.foreign) {
@@ -246,10 +243,21 @@ export class Processor {
       tx.amountCents = 0;
       review = true;
     }
+    tx.importAccountId = account.id;
+    tx.importIds = importIds(previous ?? tx, account.key);
+    if (await restoreDeletedMessage(this.actual, this.store, event, tx, account)) return;
     this.store.update(event.id, 'processing', { parsed: tx, parserRevision: PARSER_REVISION });
     const isTransfer = ['transfer_in', 'transfer_out', 'card_payment'].includes(tx.kind);
-    const transferTarget = isTransfer ? resolveTransferTarget(this.config.accounts, tx) : undefined;
+    const transferTarget = isTransfer
+      ? resolveTransferTarget(
+          this.config.accounts,
+          !manual && pendingImport?.importTransferAccountId !== undefined
+            ? { ...tx, explicitTransferAccountId: pendingImport.importTransferAccountId }
+            : tx,
+        )
+      : undefined;
     const canCategorize = !transferTarget;
+    const merchantTransaction = ['purchase', 'refund', 'fee'].includes(tx.kind);
     let suggestion: AiSuggestion | null = null;
     this.store.observeMerchant(account.id, manual?.merchant ?? tx.payee);
     const sharedMerchant = this.store.merchants.find(manual?.merchant ?? tx.payee);
@@ -259,14 +267,16 @@ export class Processor {
         templateCategory ??
         (tx.kind === 'fee' ? this.config.bankFeesCategoryId : undefined))
       : undefined;
-    if (
-      canCategorize &&
-      tx.kind !== 'withdrawal' &&
-      (!isTransfer || tx.payee !== 'Bank transfer') &&
-      !merchantReviewReason(tx.payee) &&
-      !selectedCategory &&
-      !sharedMerchant?.conflict
-    ) {
+    const skippedReason = transferTarget
+      ? 'linked_transfer'
+      : selectedCategory
+        ? 'preselected_category'
+        : tx.kind === 'withdrawal'
+          ? 'withdrawal'
+          : sharedMerchant?.conflict
+            ? 'merchant_conflict'
+            : merchantReviewReason(tx.payee);
+    if (!skippedReason) {
       const mapping = this.merchantResolver.lookup(tx.payee);
       if (mapping) {
         selectedPayee = mapping.payee;
@@ -287,6 +297,7 @@ export class Processor {
           location: input.location,
           occurredAt: tx.occurredAt,
           categories: this.config.eligibleCategories,
+          lookupMerchant: merchantTransaction,
         };
         this.store.recordEnrichment(event.id, 'history_miss', {
           merchant: tx.payee,
@@ -302,12 +313,17 @@ export class Processor {
         if (enrichment.status === 'success') {
           suggestion = enrichment.suggestion;
           const applied = suggestion.confidence >= this.minConfidence;
-          // The model may format a name, but only a confirmed alias can change its identity.
-          const payeeApplied = applied && merchantKey(suggestion.payee) === merchantKey(tx.payee);
+          const payeeApplied =
+            applied && merchantTransaction && !merchantReviewReason(suggestion.payee);
           if (payeeApplied) selectedPayee = suggestion.payee;
           if (applied) {
             selectedCategory = suggestion.categoryId;
-            this.merchantResolver.learnSuggestion(account.id, tx.payee, suggestion, event.id);
+            this.merchantResolver.learnSuggestion(
+              account.id,
+              tx.payee,
+              { ...suggestion, payee: payeeApplied ? suggestion.payee : tx.payee },
+              event.id,
+            );
           }
           this.store.update(event.id, 'processing', { suggestion });
           this.store.recordEnrichment(event.id, applied ? 'llm_success' : 'llm_low_confidence', {
@@ -315,7 +331,13 @@ export class Processor {
             result: bounded(enrichment),
             threshold: this.minConfidence,
             payeeApplied,
-            ...(!payeeApplied && applied ? { payeeReason: 'unconfirmed_merchant_alias' } : {}),
+            ...(!payeeApplied && applied
+              ? {
+                  payeeReason: merchantTransaction
+                    ? 'invalid_merchant_name'
+                    : 'counterparty_name_preserved',
+                }
+              : {}),
             categoryApplied: applied,
           });
         } else {
@@ -328,7 +350,7 @@ export class Processor {
       }
     } else {
       this.store.recordEnrichment(event.id, 'not_applicable', {
-        reason: selectedCategory ? 'user_category' : isTransfer ? 'transfer' : 'withdrawal',
+        reason: skippedReason,
         kind: tx.kind,
       });
     }
@@ -348,131 +370,179 @@ export class Processor {
     const date = DateTime.fromISO(tx.occurredAt, { setZone: true }).toISODate()!;
     const notes = transactionNotes(tx, review);
     if (isTransfer) {
-      const counterpart = this.store
-        .findTransferCounterparts(
-          event.id,
-          account.key,
-          tx.principalCents ?? tx.amountCents,
-          tx.occurredAt,
-        )
-        .find((candidate) => {
-          const prior = JSON.parse(
-            this.store.get(candidate.event_id)!.parsed!,
-          ) as ParsedTransaction;
+      const principal =
+        tx.principalCents ?? (tx.amountCents < 0 ? tx.amountCents + tx.feeCents : tx.amountCents);
+      if (transferTarget?.id === account.id)
+        throw new Error('A transfer must name two different Actual accounts');
+      const candidates = this.store
+        .findTransferCounterparts(event.id, account.key, principal, tx.occurredAt)
+        .filter((candidate) => {
+          const priorEvent = this.store.get(candidate.event_id);
+          if (!priorEvent?.parsed || !['imported', 'imported_review'].includes(priorEvent.status))
+            return false;
+          const prior = JSON.parse(priorEvent.parsed) as ParsedTransaction;
           if (!['transfer_in', 'transfer_out', 'card_payment'].includes(prior.kind)) return false;
           if (tx.explicitTransferAccountId === null || prior.explicitTransferAccountId === null)
             return false;
-          const currentTarget = transferTarget;
-          const priorTarget = resolveTransferTarget(this.config.accounts, prior);
-          if (currentTarget && currentTarget.key !== candidate.source_alias) return false;
-          if (priorTarget && priorTarget.key !== account.key) return false;
-          return currentTarget !== undefined || priorTarget !== undefined;
+          const priorAccount = this.config.accounts.find((a) =>
+            prior.importAccountId
+              ? a.id === prior.importAccountId
+              : a.key === candidate.source_alias,
+          );
+          if (!priorAccount || priorAccount.id === account.id) return false;
+          if (
+            prior.transferCounterpartyAlias &&
+            prior.transferCounterpartyAlias !== tx.accountAlias &&
+            resolveTransferAccount(this.config.accounts, prior.transferCounterpartyAlias)?.id !==
+              account.id
+          )
+            return false;
+          if (
+            tx.transferCounterpartyAlias &&
+            tx.transferCounterpartyAlias !== prior.accountAlias &&
+            resolveTransferAccount(this.config.accounts, tx.transferCounterpartyAlias)?.id !==
+              priorAccount.id
+          )
+            return false;
+          const priorTarget =
+            prior.importTransferAccountId !== undefined
+              ? prior.importTransferAccountId
+              : prior.importCategoryId === undefined
+                ? resolveTransferTarget(this.config.accounts, prior)?.id
+                : undefined;
+          if (transferTarget && transferTarget.id !== priorAccount.id) return false;
+          if (priorTarget && priorTarget !== account.id) return false;
+          return transferTarget !== undefined || Boolean(priorTarget);
         });
-      const counterpartTx = counterpart
-        ? (JSON.parse(this.store.get(counterpart.event_id)!.parsed!) as ParsedTransaction)
-        : undefined;
-      const counterpartTarget = counterpartTx
-        ? resolveTransferTarget(this.config.accounts, counterpartTx)
-        : undefined;
-      if (counterpart && counterpartTarget) {
-        tx.importTransferAccountId =
-          counterpartTarget.id === account.id
-            ? this.config.accounts.find((a) => a.key === counterpart.source_alias)?.id
-            : undefined;
-        tx.importCategoryId = undefined;
-        this.store.recordTransfer(
-          event.id,
-          account.key,
-          tx.transferCounterpartyAlias,
-          tx.principalCents ?? tx.amountCents,
-          tx.occurredAt,
-          counterpart.event_id,
-        );
-        this.store.update(event.id, 'imported', { parsed: tx });
+      if (candidates.length > 1) {
+        this.store.update(event.id, 'needs_review', {
+          error:
+            'Multiple transfer notifications match this message. Select its accounts in review.',
+        });
         return;
       }
-      // A counterpart already imported without a transfer payee covers only
-      // its own account. Import this side independently to avoid crediting
-      // that account again through Actual's linked transfer.
-      const target = counterpart ? undefined : transferTarget;
+      const counterpart = candidates[0];
+      const priorEvent = counterpart ? this.store.get(counterpart.event_id) : undefined;
+      const prior = priorEvent?.parsed
+        ? (JSON.parse(priorEvent.parsed) as ParsedTransaction)
+        : undefined;
+      const priorAccount = counterpart
+        ? this.config.accounts.find((a) =>
+            prior?.importAccountId
+              ? a.id === prior.importAccountId
+              : a.key === counterpart.source_alias,
+          )
+        : undefined;
+      const priorLinked = Boolean(
+        prior &&
+        (prior.importTransferAccountId ??
+          (prior.importCategoryId === undefined &&
+            resolveTransferTarget(this.config.accounts, prior)?.id)),
+      );
+      let coveredByCounterpart = priorLinked;
+      if (prior && priorAccount && priorEvent) {
+        const rows = await this.actual.transactions(priorAccount.id, '1900-01-01', '9999-12-31');
+        const priorIds = [
+          stableId(prior, priorAccount.key),
+          stableId(prior, priorAccount.key, 'principal'),
+        ];
+        const matches = rows.filter((row) =>
+          priorEvent.actual_transaction_id
+            ? row.id === priorEvent.actual_transaction_id
+            : row.importedId && priorIds.includes(row.importedId),
+        );
+        const live = matches.length === 1 ? matches[0] : undefined;
+        if (
+          !live ||
+          live.accountId !== priorAccount.id ||
+          live.amount !== -principal ||
+          live.isSplit ||
+          (live.transferAccountId && live.transferAccountId !== account.id) ||
+          (priorLinked && live.transferAccountId !== account.id)
+        ) {
+          this.store.update(event.id, 'needs_review', {
+            error:
+              'The counterpart transaction changed in Actual. Review the transfer before linking it.',
+          });
+          return;
+        }
+        if (!priorLinked) {
+          if (!this.actual.linkTransfer) {
+            this.store.update(event.id, 'needs_review', {
+              error:
+                'Actual transfer linking is unavailable. Review this transfer before importing it.',
+            });
+            return;
+          }
+          // A receipt can arrive before the debit that identifies its other
+          // account. Actual creates the linked debit from the existing receipt.
+          if (!live.transferAccountId) await this.actual.linkTransfer(live.id, account.id);
+          prior.importTransferAccountId = account.id;
+          delete prior.importCategoryId;
+          coveredByCounterpart = true;
+        }
+        // Persist the successful SDK update before sync so a retry can reuse it.
+        this.store.update(priorEvent.id, priorEvent.status, {
+          parsed: prior,
+          actualTransactionId: live.id,
+        });
+      }
+      const target = coveredByCounterpart ? priorAccount : transferTarget;
       tx.importTransferAccountId = target?.id ?? null;
       tx.importCategoryId = target ? undefined : (selectedCategory ?? null);
       this.store.update(event.id, 'processing', { parsed: tx });
-      if (target) {
-        const payee = await this.actual.transferPayee(target.id);
-        const principal =
-          tx.principalCents ?? (tx.amountCents < 0 ? tx.amountCents + tx.feeCents : tx.amountCents);
+      if (!coveredByCounterpart) {
         const imported = await this.importTransactions(account.id, [
           {
             date,
             amount: principal,
-            payee,
+            ...(target
+              ? { payee: await this.actual.transferPayee(target.id) }
+              : {
+                  payee_name: selectedPayee,
+                  imported_payee: tx.payee,
+                  ...(selectedCategory ? { category: selectedCategory } : {}),
+                }),
             notes,
-            imported_id: stableId(tx, account.key, 'principal'),
+            imported_id: stableId(tx, account.key, target ? 'principal' : 'main'),
           },
         ]);
         const actualTransactionId = imported.added[0] ?? imported.updated[0];
         if (actualTransactionId) this.store.update(event.id, 'processing', { actualTransactionId });
-        if (tx.feeCents) {
-          const feeImport = await this.importTransactions(account.id, [
-            {
-              date,
-              amount: -tx.feeCents,
-              payee_name: 'Bank Fees',
-              category: this.config.bankFeesCategoryId,
-              notes,
-              imported_id: stableId(tx, account.key, 'fee'),
-            },
-          ]);
-          tx.importedFeeId = feeImport.added[0] ?? feeImport.updated[0] ?? tx.importedFeeId;
-          this.store.update(event.id, 'processing', { parsed: tx });
-        }
+      }
+      if (tx.feeCents) {
+        const feeImport = await this.importTransactions(account.id, [
+          {
+            date,
+            amount: -tx.feeCents,
+            payee_name: 'Bank Fees',
+            ...(target
+              ? { category: this.config.bankFeesCategoryId }
+              : selectedCategory
+                ? { category: selectedCategory }
+                : {}),
+            notes,
+            imported_id: stableId(tx, account.key, 'fee'),
+          },
+        ]);
+        tx.importedFeeId = feeImport.added[0] ?? feeImport.updated[0] ?? tx.importedFeeId;
+        this.store.update(event.id, 'processing', { parsed: tx });
+      }
+      // Leave candidates unmatched until Actual sync succeeds. Retries can then
+      // reuse the recorded linked side without adding another transfer.
+      await this.actual.sync();
+      this.store.db.transaction(() => {
         this.store.recordTransfer(
           event.id,
           account.key,
           tx.transferCounterpartyAlias,
           principal,
           tx.occurredAt,
-        );
-      } else {
-        const imported = await this.importTransactions(account.id, [
-          {
-            date,
-            amount:
-              tx.principalCents ??
-              (tx.amountCents < 0 ? tx.amountCents + tx.feeCents : tx.amountCents),
-            payee_name: selectedPayee,
-            imported_payee: tx.payee,
-            ...(selectedCategory ? { category: selectedCategory } : {}),
-            notes,
-            imported_id: stableId(tx, account.key),
-          },
-        ]);
-        const actualTransactionId = imported.added[0] ?? imported.updated[0];
-        if (actualTransactionId) this.store.update(event.id, 'processing', { actualTransactionId });
-        if (tx.feeCents) {
-          const feeImport = await this.importTransactions(account.id, [
-            {
-              date,
-              amount: -tx.feeCents,
-              payee_name: 'Bank Fees',
-              ...(selectedCategory ? { category: selectedCategory } : {}),
-              notes,
-              imported_id: stableId(tx, account.key, 'fee'),
-            },
-          ]);
-          tx.importedFeeId = feeImport.added[0] ?? feeImport.updated[0] ?? tx.importedFeeId;
-          this.store.update(event.id, 'processing', { parsed: tx });
-        }
-        this.store.recordTransfer(
-          event.id,
-          account.key,
-          tx.transferCounterpartyAlias,
-          tx.principalCents ?? tx.amountCents,
-          tx.occurredAt,
           counterpart?.event_id,
         );
-      }
+        this.store.update(event.id, review ? 'imported_review' : 'imported');
+      })();
+      return;
     } else {
       const imported = await this.importTransactions(account.id, [
         {
@@ -488,7 +558,7 @@ export class Processor {
       const actualTransactionId = imported.added[0] ?? imported.updated[0];
       if (actualTransactionId) this.store.update(event.id, 'processing', { actualTransactionId });
     }
-    await this.actual.sync();
+    if (!isTransfer) await this.actual.sync();
     this.store.update(event.id, review ? 'imported_review' : 'imported');
   }
 }
