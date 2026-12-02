@@ -34,6 +34,29 @@ interface Observation {
 }
 const priority = { sms: 0, ai: 1, actual: 2, local: 3 };
 
+/** Explicitly saved phrases win, with the longest matching phrase choosing the merchant. */
+export function matchingMerchantId(
+  merchantName: string,
+  merchants: readonly { id: string; identifiers: readonly string[]; name_priority: number }[],
+): string | undefined {
+  const name = merchantKey(merchantName);
+  const matches = merchants.flatMap((merchant) =>
+    merchant.identifiers.flatMap((identifier) => {
+      const phrase = merchantKey(identifier);
+      return phrase && (name === phrase || (merchant.name_priority >= 4 && name.includes(phrase)))
+        ? [{ id: merchant.id, explicit: Number(merchant.name_priority >= 4), phrase }]
+        : [];
+    }),
+  );
+  matches.sort(
+    (a, b) =>
+      b.explicit - a.explicit ||
+      Array.from(b.phrase).length - Array.from(a.phrase).length ||
+      (a.phrase < b.phrase ? -1 : a.phrase > b.phrase ? 1 : 0),
+  );
+  return matches[0]?.id;
+}
+
 /** Account IDs belong to transaction evidence, never to merchant identity. */
 export class MerchantCatalog {
   constructor(private db: Database.Database) {
@@ -42,18 +65,27 @@ export class MerchantCatalog {
       CREATE INDEX IF NOT EXISTS merchant_payee_key ON merchants(payee_key);
       CREATE TABLE IF NOT EXISTS merchant_identifiers(merchant_key TEXT PRIMARY KEY,merchant_id TEXT NOT NULL REFERENCES merchants(id),identifier TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS merchant_identifier_owner ON merchant_identifiers(merchant_id);
-      CREATE TABLE IF NOT EXISTS suppressed_merchant_identifiers(merchant_key TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS suppressed_merchant_identifiers(merchant_key TEXT PRIMARY KEY,match_phrase INTEGER NOT NULL DEFAULT 0);
     `);
+    const suppressionColumns = this.db
+      .prepare('PRAGMA table_info(suppressed_merchant_identifiers)')
+      .all() as { name: string }[];
+    if (!suppressionColumns.some((column) => column.name === 'match_phrase'))
+      this.db.exec(
+        'ALTER TABLE suppressed_merchant_identifiers ADD COLUMN match_phrase INTEGER NOT NULL DEFAULT 0',
+      );
   }
   get(id: string): MerchantView | undefined {
     const row = this.db.prepare('SELECT * FROM merchants WHERE id=?').get(id) as
       Merchant | undefined;
-    if (!row) return;
+    return row ? this.withIdentifiers(row) : undefined;
+  }
+  private withIdentifiers(row: Merchant): MerchantView {
     const identifiers = this.db
       .prepare(
         'SELECT identifier FROM merchant_identifiers WHERE merchant_id=? ORDER BY identifier',
       )
-      .all(id) as { identifier: string }[];
+      .all(row.id) as { identifier: string }[];
     return {
       ...row,
       identifiers: identifiers.map((r) => r.identifier),
@@ -62,14 +94,38 @@ export class MerchantCatalog {
   }
   find(identifier: string): MerchantView | undefined {
     const row = this.db
+      .prepare(
+        `SELECT m.* FROM merchants m JOIN merchant_identifiers i ON i.merchant_id=m.id
+        WHERE i.merchant_key=? OR (m.name_priority>=4 AND instr(?,i.merchant_key)>0)
+        ORDER BY (m.name_priority>=4) DESC,LENGTH(i.merchant_key) DESC,i.merchant_key LIMIT 1`,
+      )
+      .get(merchantKey(identifier), merchantKey(identifier)) as Merchant | undefined;
+    return row ? this.withIdentifiers(row) : undefined;
+  }
+  private identifierOwner(identifier: string): MerchantView | undefined {
+    const row = this.db
       .prepare('SELECT merchant_id FROM merchant_identifiers WHERE merchant_key=?')
       .get(merchantKey(identifier)) as { merchant_id: string } | undefined;
     return row ? this.get(row.merchant_id) : undefined;
   }
   list(): MerchantView[] {
-    return (
-      this.db.prepare('SELECT id FROM merchants ORDER BY payee,id').all() as { id: string }[]
-    ).map((row) => this.get(row.id)!);
+    const merchants = this.db
+      .prepare('SELECT * FROM merchants ORDER BY payee,id')
+      .all() as Merchant[];
+    const identifiers = this.db
+      .prepare('SELECT merchant_id,identifier FROM merchant_identifiers ORDER BY identifier')
+      .all() as { merchant_id: string; identifier: string }[];
+    const byMerchant = new Map<string, string[]>();
+    for (const row of identifiers) {
+      const phrases = byMerchant.get(row.merchant_id) ?? [];
+      phrases.push(row.identifier);
+      byMerchant.set(row.merchant_id, phrases);
+    }
+    return merchants.map((merchant) => ({
+      ...merchant,
+      identifiers: byMerchant.get(merchant.id) ?? [],
+      reviewReason: merchant.review_reason,
+    }));
   }
   observe(identifier: string) {
     const existing = this.find(identifier);
@@ -87,7 +143,11 @@ export class MerchantCatalog {
     if (merchantReviewReason(input.identifier)) return;
     const key = merchantKey(input.identifier);
     if (
-      this.db.prepare('SELECT 1 FROM suppressed_merchant_identifiers WHERE merchant_key=?').get(key)
+      this.db
+        .prepare(
+          'SELECT 1 FROM suppressed_merchant_identifiers WHERE merchant_key=? OR (match_phrase=1 AND instr(?,merchant_key)>0)',
+        )
+        .get(key, key)
     )
       return;
     this.db.transaction(() => {
@@ -101,10 +161,10 @@ export class MerchantCatalog {
       const related = (
         this.db
           .prepare(
-            `SELECT DISTINCT m.id FROM merchants m LEFT JOIN merchant_identifiers i ON i.merchant_id=m.id
-        WHERE i.merchant_key=? OR (? AND m.name_confirmed=1 AND m.payee_key=?) ORDER BY m.id`,
+            `SELECT m.id FROM merchants m
+        WHERE m.id=? OR (? AND m.name_confirmed=1 AND m.payee_key=?) ORDER BY m.id`,
           )
-          .all(key, Number(allowNameMerge), nameKey(payee)) as { id: string }[]
+          .all(owner?.id ?? '', Number(allowNameMerge), nameKey(payee)) as { id: string }[]
       ).map((r) => this.get(r.id)!);
       const id = related[0]?.id ?? randomUUID();
       const now = new Date().toISOString();
@@ -189,11 +249,12 @@ export class MerchantCatalog {
             .run(id, old.id);
           this.db.prepare('DELETE FROM merchants WHERE id=?').run(old.id);
         }
-      this.db
-        .prepare(
-          'INSERT OR IGNORE INTO merchant_identifiers(merchant_key,merchant_id,identifier) VALUES(?,?,?)',
-        )
-        .run(key, id, input.identifier);
+      if (!owner)
+        this.db
+          .prepare(
+            'INSERT OR IGNORE INTO merchant_identifiers(merchant_key,merchant_id,identifier) VALUES(?,?,?)',
+          )
+          .run(key, id, input.identifier);
     })();
   }
   private write(m: Merchant) {
@@ -228,14 +289,14 @@ export class MerchantCatalog {
     ).map((r) => this.get(r.id)!);
     const keys = new Set(identifiers.map(merchantKey));
     if (keys.size !== identifiers.length)
-      throw new Error('Each SMS identifier must be unique (ignoring case and punctuation).');
+      throw new Error('Each identifying phrase must be unique (ignoring case and punctuation).');
     for (const identifier of identifiers) {
       if (merchantReviewReason(identifier))
-        throw new Error('Use merchant identifiers without dates, amounts, or generic placeholders');
-      const owner = this.find(identifier);
-      if (owner && !allowed.some((m) => m.id === owner.id))
+        throw new Error('Use identifying phrases without dates, amounts, or generic placeholders');
+      const owner = this.identifierOwner(identifier);
+      if (owner && (id ? owner.id !== id : !allowed.some((m) => m.id === owner.id)))
         throw new Error(
-          `SMS identifier “${identifier}” already belongs to ${owner.payee}. Use the same preferred name to merge them.`,
+          `Identifying phrase “${identifier}” already belongs to merchant “${owner.payee}”.`,
         );
     }
     return allowed;
@@ -261,8 +322,10 @@ export class MerchantCatalog {
         for (const identifier of old.identifiers)
           if (!keys.has(merchantKey(identifier)))
             this.db
-              .prepare('INSERT OR IGNORE INTO suppressed_merchant_identifiers VALUES(?)')
-              .run(merchantKey(identifier));
+              .prepare(
+                'INSERT INTO suppressed_merchant_identifiers(merchant_key,match_phrase) VALUES(?,?) ON CONFLICT(merchant_key) DO UPDATE SET match_phrase=MAX(match_phrase,excluded.match_phrase)',
+              )
+              .run(merchantKey(identifier), Number(old.name_priority >= 4));
         this.db.prepare('DELETE FROM merchant_identifiers WHERE merchant_id=?').run(old.id);
         this.db.prepare('DELETE FROM merchants WHERE id=?').run(old.id);
       }
@@ -294,14 +357,62 @@ export class MerchantCatalog {
       return this.get(target)!;
     })();
   }
+  /** A review confirms one name and category while retaining management-owned matching phrases. */
+  review(id: string | undefined, payee: string, categoryId?: string | null): MerchantView {
+    return this.db.transaction(() => {
+      const existing = id ? this.get(id) : this.identifierOwner(payee);
+      if (id && !existing) throw new Error('Merchant changed or was merged. Refresh the list.');
+      if (merchantReviewReason(payee))
+        throw new Error('Enter a merchant name without dates or amounts');
+      const target = existing?.id ?? randomUUID();
+      const now = new Date().toISOString();
+      const categories =
+        categoryId === undefined
+          ? (existing?.category_choices ?? '[]')
+          : JSON.stringify(categoryId ? [categoryId] : []);
+      const categoryConflict = (JSON.parse(categories) as string[]).length > 1;
+      this.write({
+        id: target,
+        payee,
+        category_id: categoryId === undefined ? (existing?.category_id ?? null) : categoryId,
+        source: 'local',
+        name_priority: Math.max(3, existing?.name_priority ?? 3),
+        category_priority:
+          categoryId === undefined
+            ? (existing?.category_priority ?? -1)
+            : Math.max(3, existing?.category_priority ?? 3),
+        name_choices: JSON.stringify([payee]),
+        category_choices: categories,
+        name_confirmed: 1,
+        conflict: Number(categoryConflict),
+        review_reason: categoryConflict
+          ? 'Conflicting saved categories — choose a shared category'
+          : null,
+        decision_at: now,
+        updated_at: now,
+      });
+      if (!existing) {
+        this.db
+          .prepare('DELETE FROM suppressed_merchant_identifiers WHERE merchant_key=?')
+          .run(merchantKey(payee));
+        this.db
+          .prepare(
+            'INSERT INTO merchant_identifiers(merchant_key,merchant_id,identifier) VALUES(?,?,?)',
+          )
+          .run(merchantKey(payee), target, payee);
+      }
+      return this.get(target)!;
+    })();
+  }
   delete(id: string): boolean {
     return this.db.transaction(() => {
       const merchant = this.get(id);
       if (!merchant) return false;
       const suppress = this.db.prepare(
-        'INSERT OR IGNORE INTO suppressed_merchant_identifiers(merchant_key) VALUES(?)',
+        'INSERT INTO suppressed_merchant_identifiers(merchant_key,match_phrase) VALUES(?,?) ON CONFLICT(merchant_key) DO UPDATE SET match_phrase=MAX(match_phrase,excluded.match_phrase)',
       );
-      for (const identifier of merchant.identifiers) suppress.run(merchantKey(identifier));
+      for (const identifier of merchant.identifiers)
+        suppress.run(merchantKey(identifier), Number(merchant.name_priority >= 4));
       this.db.prepare('DELETE FROM merchant_identifiers WHERE merchant_id=?').run(id);
       this.db.prepare('DELETE FROM merchants WHERE id=?').run(id);
       return true;

@@ -64,14 +64,3 @@ export function patternFromSelections(message: string, selections: TemplateSelec
   }
   return (pattern + message.slice(end)).trim();
 }
-
-export const templateDateFormats = {
-  iso: 'ISO (2026-11-05 14:30)',
-  'd/M/yyyy H:mm': 'Day/month/year + time (5/11/2026 14:30)',
-  'd/M/yy H:mm': 'Day/month/short year + time (5/11/26 14:30)',
-  'yy/M/d H:mm': 'Short year/month/day + time (26/11/5 14:30)',
-  'd/M/yyyy': 'Day/month/year (5/11/2026)',
-  'd/M/yy': 'Day/month/short year (5/11/26)',
-  'yy/M/d': 'Short year/month/day (26/11/5)',
-} as const;
-export type TemplateDateFormat = keyof typeof templateDateFormats;

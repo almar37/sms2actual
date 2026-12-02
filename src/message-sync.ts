@@ -8,9 +8,11 @@ import type {
   ResolvedConfig,
   ResolvedAccount,
   TxKind,
+  SmsInput,
 } from './types.js';
+import { messageArrivalTime } from './parsing/extractors.js';
 import { stableId } from './transaction-id.js';
-import { merchantKey } from './merchant-resolver.js';
+import { merchantReviewReason } from './merchant-identity.js';
 import { resolveAccount, resolveTransferTarget } from './routing.js';
 
 export interface MessageEdit {
@@ -19,6 +21,7 @@ export interface MessageEdit {
   amountCents: number;
   feeCents: number;
   payee: string;
+  merchantId?: string;
   categoryId?: string;
   targetAccountId?: string;
   occurredAt: string;
@@ -267,7 +270,13 @@ export async function readMessageActual(
         : ['purchase', 'fee', 'withdrawal'].includes(tx.kind)
           ? tx.kind
           : 'purchase';
-  const oldTime = DateTime.fromISO(tx.occurredAt).setZone('Asia/Riyadh').toFormat('HH:mm:ss');
+  const input = event.payload ? (JSON.parse(event.payload) as SmsInput) : undefined;
+  const occurredAt = input?.receivedAt
+    ? messageArrivalTime(input.receivedAt)
+    : DateTime.fromISO(
+        `${principal.date}T${DateTime.fromISO(tx.occurredAt).setZone('Asia/Riyadh').toFormat('HH:mm:ss')}`,
+        { zone: 'Asia/Riyadh' },
+      ).toISO()!;
   return {
     revision: revision(principal, fee),
     principal,
@@ -281,9 +290,7 @@ export async function readMessageActual(
       payee: principal.payeeName ?? tx.payee,
       categoryId: principal.categoryId,
       targetAccountId: principal.transferAccountId,
-      occurredAt: DateTime.fromISO(`${principal.date}T${oldTime}`, {
-        zone: 'Asia/Riyadh',
-      }).toISO()!,
+      occurredAt,
       notes: principal.notes ?? '',
     },
   };
@@ -303,7 +310,10 @@ export async function saveMessageActual(
   const state = await readMessageActual(actual, store, config, event);
   if (state.revision !== expectedRevision)
     throw new Error('The transaction changed in Actual. Reopen this message before saving');
+  const occurredAt = state.form.occurredAt;
   const linked = isTransfer(edit.kind) && Boolean(edit.targetAccountId);
+  if (edit.merchantId && !store.merchants.get(edit.merchantId))
+    throw new Error('This merchant changed. Refresh the list before saving.');
   const positive = ['deposit', 'refund', 'transfer_in'].includes(edit.kind);
   const principalAmount = (positive ? 1 : -1) * edit.amountCents;
   const tx = JSON.parse(event.parsed!) as ParsedTransaction;
@@ -311,7 +321,7 @@ export async function saveMessageActual(
   if (edit.feeCents && !feeId && (!state.combinedFee || linked)) {
     const imported = await actual.importTransactions(edit.accountId, [
       {
-        date: edit.occurredAt.slice(0, 10),
+        date: occurredAt.slice(0, 10),
         amount: -edit.feeCents,
         payee_name: 'Bank Fees',
         category: linked ? config.bankFeesCategoryId : edit.categoryId,
@@ -333,7 +343,7 @@ export async function saveMessageActual(
     {
       id: state.principal.id,
       accountId: edit.accountId,
-      date: edit.occurredAt.slice(0, 10),
+      date: occurredAt.slice(0, 10),
       amount: state.combinedFee && !linked ? principalAmount - edit.feeCents : principalAmount,
       payeeName: edit.payee,
       transferAccountId: linked ? edit.targetAccountId : undefined,
@@ -345,7 +355,7 @@ export async function saveMessageActual(
     updates.push({
       id: feeId,
       accountId: edit.accountId,
-      date: edit.occurredAt.slice(0, 10),
+      date: occurredAt.slice(0, 10),
       amount: -edit.feeCents,
       payeeName: 'Bank Fees',
       transferAccountId: undefined,
@@ -362,7 +372,7 @@ export async function saveMessageActual(
     principalCents: isTransfer(edit.kind) ? principalAmount : undefined,
     feeCents: edit.feeCents,
     payee: edit.payee,
-    occurredAt: edit.occurredAt,
+    occurredAt,
     note: edit.notes ?? '',
     foreign: undefined,
     balanceCents: undefined,
@@ -376,6 +386,22 @@ export async function saveMessageActual(
     importedFeeId: feeId,
   };
   store.db.transaction(() => {
+    const selectedMerchant = edit.merchantId
+      ? store.merchants.get(edit.merchantId)
+      : store.merchants.list().find((merchant) => merchant.payee === edit.payee);
+    const changed =
+      edit.payee !== state.form.payee ||
+      (edit.categoryId || null) !== (state.form.categoryId || null);
+    const merchant =
+      !linked && edit.payee && !merchantReviewReason(edit.payee) && (!selectedMerchant || changed)
+        ? store.merchants.review(
+            selectedMerchant?.id,
+            edit.payee,
+            edit.categoryId === undefined ? undefined : edit.categoryId || null,
+          )
+        : linked
+          ? undefined
+          : selectedMerchant;
     store.db
       .prepare(
         'INSERT INTO console_overrides(event_id,value) VALUES(?,?) ON CONFLICT(event_id) DO UPDATE SET value=excluded.value',
@@ -386,7 +412,8 @@ export async function saveMessageActual(
           transaction,
           accountId: edit.accountId,
           categoryId: edit.categoryId,
-          merchant: tx.payee,
+          merchant: edit.payee,
+          merchantId: merchant?.id,
         }),
       );
     store.update(event.id, 'imported', {
@@ -398,14 +425,5 @@ export async function saveMessageActual(
       transactionId: state.principal.id,
       feeTransactionId: feeId,
     });
-    if (edit.categoryId && !linked)
-      store.putLocalMapping({
-        account_id: edit.accountId,
-        merchant_key: merchantKey(tx.payee),
-        payee: edit.payee,
-        category_id: edit.categoryId,
-        source_ref: `console-review:${event.id}`,
-        decision_at: new Date().toISOString(),
-      });
   })();
 }

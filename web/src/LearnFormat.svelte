@@ -20,11 +20,12 @@
     values = $state<TemplateSelections>(
       untrack(() => JSON.parse(JSON.stringify(event.reviewSelections ?? {}))),
     ),
-    field = $state<SelectionField>('amount'),
+    field = $state<SelectionField | ''>(''),
     selectedText = $state<{ value: string; start: number } | null>(null),
     busy = $state(false),
     error = $state('');
   const templateActions = [...actions, ['ignored', 'Ignore']] as const;
+  const editableFields = selectionFields.filter((key) => key !== 'date');
   const labels: Record<SelectionField, string> = {
     amount: 'Amount',
     merchant: 'Merchant identifier',
@@ -32,7 +33,7 @@
     balance: 'Balance',
     fee: 'Fee',
     to: 'Counterparty suffix',
-    date: 'Date text',
+    date: 'Changing message text',
   };
   const draft = $derived.by(() => {
     if (kind === 'ignored') return { pattern: '', error: '' };
@@ -54,7 +55,7 @@
         : null;
   }
   function useSelection() {
-    if (selectedText) values[field] = { ...selectedText };
+    if (selectedText && field) values[field] = { ...selectedText };
     error = '';
   }
   function update(key: SelectionField, value: string) {
@@ -94,7 +95,7 @@
     </p>{/if}
   <p class="muted small">
     Select the values in the received SMS, or copy them exactly into the boxes below. Keep currency
-    symbols and labels outside the selection. All unmarked text stays fixed in future messages.
+    symbols and labels outside the selection.
   </p>
   <label
     >Received SMS — select a value<textarea
@@ -104,12 +105,18 @@
       onselect={capture}
       dir="auto"></textarea></label
   >
-  <div class="field-inserter">
-    <select aria-label="Selected SMS field" bind:value={field}
-      >{#each selectionFields as key (key)}<option value={key}>{labels[key]}</option>{/each}</select
-    >
-    <button type="button" disabled={!selectedText} onclick={useSelection}>Use selected text</button>
-  </div>
+  {#if kind !== 'ignored'}<div class="field-inserter">
+      <label
+        >Assign selected text to<select bind:value={field}
+          ><option value="" disabled>Choose a field</option
+          >{#each editableFields as key (key)}<option value={key}>{labels[key]}</option
+            >{/each}</select
+        ></label
+      >
+      <button type="button" disabled={!selectedText || !field} onclick={useSelection}
+        >Use selected text</button
+      >
+    </div>{/if}
   <form onsubmit={save}>
     <div class="form-grid">
       <label
@@ -136,7 +143,7 @@
           >Any phrase selects this message class before its fields are extracted.</small
         ></label
       >
-      {#if kind !== 'ignored'}{#each selectionFields as key (key)}
+      {#if kind !== 'ignored'}{#each editableFields as key (key)}
           {@const invalid = values[key]
             ? selectionError(event.input.message, values[key]!)
             : undefined}
@@ -165,14 +172,10 @@
           ></label
         >{/if}
     </div>
-    {#if pattern}<div class="parse-result">
-        <strong>Future message pattern</strong>
-        <pre dir="auto">{pattern}</pre>
-      </div>{/if}
     {#if kind !== 'ignored'}<p class="muted small">
-        Select the positive SAR amount. Transactions use the SMS arrival time. Select every value
-        that changes, including the balance, fees, and account suffix when present. Saving validates
-        the format and account route, then queues this SMS for import.
+        Transactions use the SMS arrival date and time. Recognized dates inside the message are
+        handled automatically when matching future messages. Select the positive SAR amount and
+        other changing values, including the balance, fees, and account suffix when present.
       </p>{/if}
     {#if draft.error && values.amount?.value}<div class="error" role="alert">
         {draft.error}

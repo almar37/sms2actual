@@ -20,6 +20,8 @@ import { transactionNotes } from './transaction-notes.js';
 import { merchantReviewReason } from './merchant-identity.js';
 import { recheckMerchants } from './merchant-recheck.js';
 import { restoreDeletedMessage } from './message-sync.js';
+import { merchantClassificationCatalog } from './enricher.js';
+import { messageArrivalTime } from './parsing/extractors.js';
 
 const retryMs = [60_000, 300_000, 1_800_000, 7_200_000];
 // Historical imports used the parsed SMS suffix. Keep that stable whenever a
@@ -169,6 +171,7 @@ export class Processor {
           accountId: string;
           categoryId?: string;
           merchant?: string;
+          merchantId?: string;
         })
       : undefined;
     const templateCategory = manual ? undefined : result.templateCategory;
@@ -193,7 +196,13 @@ export class Processor {
       );
       return;
     }
-    const tx = result.transaction;
+    // An interrupted legacy import may already have its principal in Actual.
+    // Keep its date stable so a pending fee stays on the same day.
+    const tx = {
+      ...result.transaction,
+      occurredAt:
+        !manual && pendingImport ? pendingImport.occurredAt : messageArrivalTime(input.receivedAt),
+    };
     const awaitingReceiver =
       !manual &&
       !pendingImport?.importAccountId &&
@@ -259,8 +268,10 @@ export class Processor {
     const canCategorize = !transferTarget;
     const merchantTransaction = ['purchase', 'refund', 'fee'].includes(tx.kind);
     let suggestion: AiSuggestion | null = null;
-    this.store.observeMerchant(account.id, manual?.merchant ?? tx.payee);
-    const sharedMerchant = this.store.merchants.find(manual?.merchant ?? tx.payee);
+    if (!manual?.merchantId) this.store.observeMerchant(manual?.merchant ?? tx.payee);
+    const sharedMerchant = manual?.merchantId
+      ? this.store.merchants.get(manual.merchantId)
+      : this.store.merchants.find(manual?.merchant ?? tx.payee);
     let selectedPayee = tx.payee;
     let selectedCategory: string | undefined = canCategorize
       ? (manual?.categoryId ??
@@ -277,9 +288,9 @@ export class Processor {
             ? 'merchant_conflict'
             : merchantReviewReason(tx.payee);
     if (!skippedReason) {
-      const mapping = this.merchantResolver.lookup(tx.payee);
+      const mapping = this.merchantResolver.lookup(tx.payee, manual?.merchantId);
       if (mapping) {
-        selectedPayee = mapping.payee;
+        if (!manual) selectedPayee = mapping.payee;
         selectedCategory = mapping.category_id;
         this.store.recordEnrichment(event.id, 'history_hit', {
           merchant: tx.payee,
@@ -305,25 +316,37 @@ export class Processor {
           accountId: account.id,
         });
         const started = Date.now();
-        const enrichment = await this.ai.enrich(request).catch((error) => ({
-          status: 'network_error' as const,
-          durationMs: Date.now() - started,
-          error: error instanceof Error ? error.message : String(error),
-        }));
+        const enrichment = await this.ai
+          .enrich({
+            ...request,
+            merchants:
+              merchantTransaction && !manual
+                ? merchantClassificationCatalog(
+                    this.store.merchants.list(),
+                    this.config.eligibleCategories,
+                  )
+                : [],
+          })
+          .catch((error) => ({
+            status: 'network_error' as const,
+            durationMs: Date.now() - started,
+            error: error instanceof Error ? error.message : String(error),
+          }));
         if (enrichment.status === 'success') {
           suggestion = enrichment.suggestion;
           const applied = suggestion.confidence >= this.minConfidence;
           const payeeApplied =
-            applied && merchantTransaction && !merchantReviewReason(suggestion.payee);
+            applied && !manual && merchantTransaction && !merchantReviewReason(suggestion.payee);
           if (payeeApplied) selectedPayee = suggestion.payee;
           if (applied) {
             selectedCategory = suggestion.categoryId;
-            this.merchantResolver.learnSuggestion(
-              account.id,
-              tx.payee,
-              { ...suggestion, payee: payeeApplied ? suggestion.payee : tx.payee },
-              event.id,
-            );
+            if (!manual?.merchantId)
+              this.merchantResolver.learnSuggestion(
+                account.id,
+                tx.payee,
+                { ...suggestion, payee: payeeApplied ? suggestion.payee : tx.payee },
+                event.id,
+              );
           }
           this.store.update(event.id, 'processing', { suggestion });
           this.store.recordEnrichment(event.id, applied ? 'llm_success' : 'llm_low_confidence', {
@@ -333,9 +356,11 @@ export class Processor {
             payeeApplied,
             ...(!payeeApplied && applied
               ? {
-                  payeeReason: merchantTransaction
-                    ? 'invalid_merchant_name'
-                    : 'counterparty_name_preserved',
+                  payeeReason: manual
+                    ? 'reviewed_name_preserved'
+                    : merchantTransaction
+                      ? 'invalid_merchant_name'
+                      : 'counterparty_name_preserved',
                 }
               : {}),
             categoryApplied: applied,
@@ -354,7 +379,7 @@ export class Processor {
         kind: tx.kind,
       });
     }
-    if (manual?.categoryId && canCategorize)
+    if (manual?.categoryId && !manual.merchantId && canCategorize)
       this.store.putLocalMapping({
         account_id: account.id,
         merchant_key: merchantKey(manual.merchant ?? tx.payee),

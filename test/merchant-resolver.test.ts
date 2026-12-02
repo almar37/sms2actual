@@ -194,6 +194,39 @@ describe('merchant history resolver', () => {
     expect(resolver.lookup('MYSR*Jahe')).toBeUndefined();
   });
 
+  it('uses an explicitly selected merchant ID when its preferred name is unrelated to its phrases', () => {
+    const { store, resolver } = setup([]);
+    const selected = store.merchants.save(undefined, 'Coffee company', ['POS ABC'], 'food');
+    store.merchants.save(undefined, 'Other company', ['Coffee'], 'shopping');
+    expect(resolver.lookup('Coffee company', selected.id)).toMatchObject({
+      payee: 'Coffee company',
+      category_id: 'food',
+      source_ref: selected.id,
+    });
+    expect(resolver.lookup('Coffee company', 'deleted')).toBeUndefined();
+  });
+
+  it('does not create a second merchant from the canonical payee on an unchanged service import', async () => {
+    const history: HistoricalTransaction[] = [
+      {
+        id: 'reviewed-actual',
+        importedId: 'sms:reviewed',
+        accountId: 'checking-id',
+        date: '2026-10-01',
+        importedPayee: 'Coffee company',
+        payeeName: 'Coffee company',
+        categoryId: 'food',
+      },
+    ];
+    const { store, resolver } = setup(history);
+    const merchant = store.merchants.save(undefined, 'Coffee company', ['POS ABC'], 'food');
+    store.recordMerchantImport('sms:reviewed', merchant.payee, 'food');
+    await resolver.refresh();
+    expect(store.merchants.list()).toEqual([merchant]);
+    expect(store.merchants.find('Coffee company')).toBeUndefined();
+    expect(resolver.lookup(merchant.payee, merchant.id)?.category_id).toBe('food');
+  });
+
   it('does not treat legacy imports without a baseline as confirmed history', async () => {
     const { resolver } = setup([
       {

@@ -50,14 +50,7 @@ export const actions = [
   ['fee', 'Bank fee'],
 ] as const;
 
-export function localDateInput(value: string, includeSeconds = false) {
+export function localDateInput(value: string) {
   const date = new Date(value);
-  return new Date(date.getTime() - date.getTimezoneOffset() * 60000)
-    .toISOString()
-    .slice(0, includeSeconds ? 19 : 16);
-}
-export function localDateIso(value: string) {
-  const offset = -new Date(value).getTimezoneOffset();
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${value.length === 16 ? value + ':00' : value}${offset >= 0 ? '+' : '-'}${pad(Math.floor(Math.abs(offset) / 60))}:${pad(Math.abs(offset) % 60)}`;
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 19);
 }

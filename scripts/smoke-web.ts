@@ -62,7 +62,8 @@ const reviewTransferEvent = store.enqueue({
 });
 store.update(reviewTransferEvent.id, 'needs_review', { parserReason: 'unrecognized_template' });
 
-const learnableMessage = 'Receipt shop=Coffee; charged=25.50 SAR; card=1234; available=900.00';
+const learnableMessage =
+  'Receipt shop=Coffee; charged=25.50 SAR; card=1234; available=900.00; date=2026-01-02 01:23';
 const learnableEvent = store.enqueue({
   sender: 'SAB',
   message: learnableMessage,
@@ -435,6 +436,7 @@ try {
     fullPage: true,
     animations: 'disabled',
   });
+  store.merchants.save(undefined, 'Review Bakery', ['BAKERY_ALIAS'], 'groceries');
   await page.getByRole('link', { name: 'SMS inbox', exact: true }).click();
   await page.getByRole('button', { name: transferMessage, exact: true }).click();
   await expect(page.getByRole('combobox', { name: /^Payee account/ })).toHaveValue('savings');
@@ -460,9 +462,23 @@ try {
   await expect(transferReview.getByRole('spinbutton', { name: /^Amount/ })).toHaveValue('200');
   await expect(transferReview.getByRole('spinbutton', { name: /^Fees/ })).toHaveValue('0.29');
   await expect(transferReview.getByRole('spinbutton', { name: /^Fees/ })).toBeEnabled();
-  await expect(transferReview.getByRole('textbox', { name: /^Payee/ })).toHaveValue(
+  await expect(transferReview.getByRole('combobox', { name: /^Payee \/ merchant/ })).toHaveValue(
     'Water Provider',
   );
+  const merchantPicker = transferReview.getByRole('combobox', { name: /^Payee \/ merchant/ });
+  await merchantPicker.fill('BAKERY_ALIAS');
+  await expect(transferReview.getByRole('option', { name: /Review Bakery/ })).toBeVisible();
+  await merchantPicker.press('ArrowDown');
+  await merchantPicker.press('Enter');
+  await expect(merchantPicker).toHaveValue('Review Bakery');
+  await expect(transferReview.getByRole('combobox', { name: /^Category/ })).toHaveValue(
+    'groceries',
+  );
+  await merchantPicker.fill('Water Provider');
+  await expect(transferReview).toContainText(
+    'No saved merchant matches. Save to create this merchant.',
+  );
+  await transferReview.getByRole('textbox', { name: /^Notes/ }).focus();
   await expect(transferReview).toContainText('Source bank:');
   const transferCategory = transferReview.getByRole('combobox', { name: /^Category/ });
   await transferCategory.selectOption('food');
@@ -500,7 +516,7 @@ try {
   await page.keyboard.press('Escape');
   await page.getByRole('button', { name: 'Editable imported purchase', exact: true }).click();
   const importedEditor = page.getByRole('dialog', { name: 'Review message' });
-  await expect(importedEditor.getByRole('textbox', { name: /^Payee/ })).toHaveValue(
+  await expect(importedEditor.getByRole('combobox', { name: /^Payee \/ merchant/ })).toHaveValue(
     'Air Arabia from Actual',
   );
   await expect(importedEditor.getByRole('textbox', { name: 'Notes', exact: true })).toHaveValue(
@@ -516,6 +532,10 @@ try {
     notes: 'Flight booking',
   });
   expect(editableRows).toHaveLength(1);
+  expect(store.merchants.find('Air Arabia from Actual')).toMatchObject({
+    name_priority: 3,
+    category_id: 'food',
+  });
   const keepRow = page
     .getByRole('row')
     .filter({ has: page.getByRole('button', { name: 'SMS deletion keeps Actual', exact: true }) });
@@ -571,14 +591,16 @@ try {
   ).toHaveValue('١٢٣٤');
   await expect(suggestedTeaching.getByRole('textbox', { name: /^Fee/ })).toHaveValue('٠٫٢٩');
   await expect(suggestedTeaching.getByRole('textbox', { name: /^Balance/ })).toHaveValue('٩٠٠٠');
-  await expect(suggestedTeaching.getByRole('textbox', { name: /^Date text/ })).toHaveValue(
-    '11/11/26 20:08',
-  );
+  await expect(suggestedTeaching.getByRole('textbox', { name: /date/i })).toHaveCount(0);
   await expect(suggestedTeaching).toContainText('Recognized values are filled in below.');
   expect(store.get(suggestedEvent.id)?.status).toBe('unsupported_format');
   await page.keyboard.press('Escape');
   await page.getByRole('button', { name: learnableMessage, exact: true }).click();
   const teaching = page.locator('.learn-format');
+  const teachingReview = page.getByRole('dialog', { name: 'Review message' });
+  await expect(teachingReview.locator('.sms-original p')).toHaveCount(0);
+  await expect(teaching.locator('pre')).toHaveCount(0);
+  await expect(teaching.getByRole('combobox', { name: 'Assign selected text to' })).toHaveValue('');
   await teaching
     .getByRole('textbox', { name: 'Format name', exact: true })
     .fill('Learned receipts');
@@ -600,7 +622,9 @@ try {
     element.setSelectionRange(start, start + 6);
     element.dispatchEvent(new Event('select', { bubbles: true }));
   });
-  await teaching.getByRole('combobox', { name: 'Selected SMS field' }).selectOption('merchant');
+  await teaching
+    .getByRole('combobox', { name: 'Assign selected text to' })
+    .selectOption('merchant');
   await teaching.getByRole('button', { name: 'Use selected text' }).click();
   await expect(merchantSelection).toHaveValue('Coffee');
   await expect(merchantSelection).toHaveAttribute('aria-invalid', 'false');
@@ -611,17 +635,38 @@ try {
   await expect(page.getByRole('status')).toContainText('Format learned.');
   expect(store.get(learnableEvent.id)?.status).toBe('queued');
   expect(settings.templates().find((t) => t.name === 'Learned receipts')?.pattern).toBe(
-    'Receipt shop={merchant}; charged={amount} SAR; card={suffix}; available={balance}',
+    'Receipt shop={merchant}; charged={amount} SAR; card={suffix}; available={balance}; date={date}',
+  );
+  const learnedPreview = await page.request.post(origin + '/api/console/parse', {
+    headers: { origin },
+    data: {
+      message: learnableMessage.replace('2026-01-02 01:23', '2026-02-03 02:34'),
+      sender: 'SAB',
+      receivedAt: '2026-11-07T00:15:00+03:00',
+    },
+  });
+  expect(learnedPreview.status()).toBe(200);
+  expect((await learnedPreview.json()).transaction.occurredAt).toBe(
+    '2026-11-07T00:15:00.000+03:00',
   );
   await page.getByRole('link', { name: 'Merchants', exact: true }).click();
   await page.getByRole('button', { name: 'Add merchant' }).click();
-  await page.getByLabel('SMS identifiers').fill('COFFEE HOUSE\nCOFFEE HOUSE POS');
+  await page.getByLabel('Identifying phrases').fill('COFFEE HOUSE\nCOFFEE HOUSE POS');
   await page.getByLabel('Preferred name / payee').fill('Coffee House');
   await expect(page.getByRole('dialog').getByRole('combobox', { name: /^Account/ })).toHaveCount(0);
   await page.getByRole('combobox', { name: /^Category/ }).selectOption('food');
   await page.getByRole('button', { name: 'Save merchant' }).click();
   await expect(page.getByRole('table')).toContainText('Coffee House');
   const savedMerchant = store.merchants.find('COFFEE HOUSE')!;
+  expect(store.merchants.find('POS COFFEE HOUSE RIYADH')?.id).toBe(savedMerchant.id);
+  await page.getByRole('button', { name: 'Add merchant' }).click();
+  await page.getByLabel('Identifying phrases').fill('coffee-house');
+  await page.getByLabel('Preferred name / payee').fill('Another coffee merchant');
+  await page.getByRole('button', { name: 'Save merchant' }).click();
+  await expect(page.getByRole('dialog').getByRole('alert')).toContainText(
+    'Identifying phrase “coffee-house” already belongs to merchant “Coffee House”.',
+  );
+  await page.getByRole('dialog').getByRole('button', { name: 'Cancel', exact: true }).click();
   const messagesBeforeMerchantDeletion = store.list({ limit: 100 }).length;
   const actualBeforeMerchantDeletion = structuredClone(deletionRows);
   await page.getByRole('button', { name: 'Delete Coffee House', exact: true }).click();
@@ -637,7 +682,19 @@ try {
   expect(store.list({ limit: 100 }).length).toBe(messagesBeforeMerchantDeletion);
   expect(deletionRows).toEqual(actualBeforeMerchantDeletion);
   await page.getByRole('link', { name: 'Message templates', exact: true }).click();
+  await page
+    .locator('.template-card')
+    .filter({ has: page.getByRole('heading', { name: 'Learned receipts', exact: true }) })
+    .getByRole('button', { name: 'Edit template', exact: true })
+    .click();
+  await expect(page.locator('.template-builder')).toContainText('SMS arrival');
+  await page.getByRole('button', { name: 'Test this example' }).click();
+  await expect(page.locator('.template-builder')).toContainText('2026-11-06T10:00:00.000+03:00');
+  await page.getByLabel('Paste a reference message').fill(learnableMessage + ' replacement');
+  await expect(page.locator('.template-builder')).toContainText('Preview time');
+  await page.getByRole('button', { name: 'Close template builder' }).click();
   await page.getByRole('button', { name: 'Create template', exact: true }).click();
+  await expect(page.locator('.template-builder')).toContainText('Preview time');
   await page.getByLabel('SMS sender').fill('SAB');
   await page.getByLabel('Paste a reference message').fill('Purchase SAR 12.50 at Coffee card 1234');
   await page.getByLabel('Template name').fill('Everyday card purchase');
@@ -651,7 +708,16 @@ try {
   await expect(page.getByRole('combobox', { name: /^Category/ })).toHaveValue('food');
   await expect(page.getByRole('combobox', { name: /^Category/ })).toBeEnabled();
   await page.getByRole('combobox', { name: /^Message class/ }).selectOption('purchase');
+  const previewStarted = Date.now();
+  const newTemplatePreview = page.waitForResponse(
+    (response) =>
+      response.url().endsWith('/api/console/parse') && response.request().method() === 'POST',
+  );
   await page.getByRole('button', { name: 'Test this example' }).click();
+  const newTemplateResult = await (await newTemplatePreview).json();
+  expect(Date.parse(newTemplateResult.transaction.occurredAt)).toBeGreaterThanOrEqual(
+    previewStarted,
+  );
   await expect(page.getByText('It matches. Your template is ready.')).toBeVisible();
   await page.getByRole('button', { name: 'Save template', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Everyday card purchase' })).toBeVisible();

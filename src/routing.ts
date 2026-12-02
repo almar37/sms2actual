@@ -1,4 +1,4 @@
-import type { Bank, ParsedTransaction, ResolvedAccount } from './types.js';
+import type { ParsedTransaction, ResolvedAccount } from './types.js';
 
 export function resolveAccount(
   accounts: ResolvedAccount[],
@@ -51,18 +51,6 @@ export function resolveBillPaymentAccount(
     account.match.billPaymentIdentifiers?.includes(identifier),
   );
   return oneAccount(matches, `Ambiguous bill payment account identifier: ${identifier}`);
-}
-
-/** @deprecated Use resolveTransferAccount for cross-bank transfer lookup. */
-export function resolveAccountBySuffix(
-  accounts: ResolvedAccount[],
-  bank: Bank,
-  suffix: string,
-): ResolvedAccount | undefined {
-  return resolveTransferAccount(
-    accounts.filter((account) => account.match.bank === bank),
-    suffix,
-  );
 }
 
 /** Shared destination routing for imports and the message details panel. */

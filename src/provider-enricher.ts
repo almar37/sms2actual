@@ -46,6 +46,7 @@ export class ConfigurableEnricher implements Enricher {
       location: input.location,
       occurredAt: input.occurredAt,
       categories: input.categories,
+      merchants: input.merchants,
       merchantSearch,
     };
     const started = Date.now();
@@ -113,9 +114,7 @@ export class ConfigurableEnricher implements Enricher {
             .join('');
       if (typeof text !== 'string' || !text.trim())
         throw new Error('Provider returned no classification text');
-      const suggestion = parseClassification(text);
-      if (!input.categories.some((c) => c.id === suggestion.categoryId))
-        throw new Error('Provider selected an unknown category');
+      const suggestion = parseClassification(text, input);
       return {
         status: 'success',
         suggestion,

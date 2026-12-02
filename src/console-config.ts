@@ -6,10 +6,6 @@ import { ignoredSmsReason, parseSms, type ParseResult } from './parser.js';
 import type { ParserConfig } from './parsing/config.js';
 import { messageArrivalTime, normalizeMessage } from './parsing/extractors.js';
 import { resolveSmsSource } from './sms-source.js';
-import { templateDateFormats, type TemplateDateFormat } from './template-selection.js';
-export const templateDateFormatSchema = z.enum(
-  Object.keys(templateDateFormats) as [TemplateDateFormat, ...TemplateDateFormat[]],
-);
 
 export const actionSchema = z.enum([
   'purchase',
@@ -95,9 +91,11 @@ export const templateSchema = z
     flaggedStrings: flaggedStringsSchema.optional(),
     pattern: z.string().trim().max(4000).default(''),
     sample: z.string().max(4000).optional(),
+    receivedAt: z.string().datetime({ offset: true }).optional(),
     sender: z.string().max(100).optional(),
     categoryId: z.string().optional(),
-    dateFormat: templateDateFormatSchema.optional(),
+    // Discard obsolete saved metadata while keeping older templates editable.
+    dateFormat: z.unknown().optional(),
     enabled: z.boolean().default(true),
   })
   .strict()
@@ -115,7 +113,8 @@ export const templateSchema = z
         path: ['pattern'],
         message: 'Add flagged phrases or an extraction pattern',
       });
-  });
+  })
+  .transform(({ dateFormat: _dateFormat, ...template }) => template);
 export type MessageTemplate = z.infer<typeof templateSchema>;
 
 export class ConsoleConfig {

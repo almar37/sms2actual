@@ -186,10 +186,17 @@ export interface ActualAdapter {
   importTransactions(accountId: string, transactions: ActualTransaction[]): Promise<ImportResult>;
 }
 export interface AiSuggestion {
+  merchantId?: string;
   payee: string;
   categoryId: string;
   confidence: number;
   reason: string;
+}
+export interface ClassificationMerchant {
+  id: string;
+  payee: string;
+  identifiers: string[];
+  categoryId?: string;
 }
 export interface MerchantSearchResult {
   status:
@@ -212,6 +219,7 @@ export interface Enricher {
     location?: Location;
     occurredAt: string;
     categories: { id: string; name: string }[];
+    merchants?: ClassificationMerchant[];
     /** Public search is for merchant descriptors, never personal transfer counterparties. */
     lookupMerchant?: boolean;
   }): Promise<EnrichmentResult>;

@@ -112,6 +112,67 @@ describe('merchant online lookup', () => {
     },
   );
 
+  it.each(['opencode', 'openai', 'anthropic'] as const)(
+    'supplies identifying phrases to %s and validates the selected catalog merchant',
+    async (provider) => {
+      const merchants = [
+        {
+          id: 'saved-books',
+          payee: 'Sample Books',
+          identifiers: ['SAMPLE BK'],
+          categoryId: 'shopping',
+        },
+      ];
+      let selectedId = 'saved-books';
+      const request = vi.fn<typeof fetch>().mockImplementation(async () => {
+        const text = JSON.stringify({
+          ...suggestion,
+          merchantId: selectedId,
+          payee: 'Invented spelling',
+          categoryId: 'food',
+        });
+        return new Response(
+          JSON.stringify(
+            provider === 'opencode'
+              ? { choices: [{ message: { content: text } }] }
+              : provider === 'openai'
+                ? { output: [{ content: [{ type: 'output_text', text }] }] }
+                : { content: [{ type: 'text', text }] },
+          ),
+        );
+      });
+      const settings = {
+        get: () => true,
+        ai: () => ({ provider, apiKey: 'secret', model: 'model' }),
+      } as unknown as ConsoleConfig;
+      const enricher = new ConfigurableEnricher(settings, undefined, request);
+      const classificationInput = {
+        ...input,
+        merchant: 'SAMPLe BKS BRANCH 8',
+        lookupMerchant: false,
+        merchants,
+        categories: [...input.categories, { id: 'food', name: 'Food' }],
+      };
+
+      expect(await enricher.enrich(classificationInput)).toMatchObject({
+        status: 'success',
+        suggestion: { merchantId: 'saved-books', payee: 'Sample Books', categoryId: 'shopping' },
+      });
+      const body = JSON.parse(String(request.mock.calls[0]![1]?.body));
+      const content =
+        provider === 'openai'
+          ? body.input
+          : (body.messages[1]?.content ?? body.messages[0].content);
+      expect(JSON.parse(content).merchants).toEqual(merchants);
+
+      selectedId = 'unknown-merchant';
+      expect(await enricher.enrich(classificationInput)).toMatchObject({
+        status: 'invalid_response',
+        error: 'Unknown merchant ID',
+      });
+    },
+  );
+
   it('continues classification after a failed search and keeps its diagnostics', async () => {
     const request = vi
       .fn<typeof fetch>()

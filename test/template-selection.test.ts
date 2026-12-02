@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { patternFromSelections, selectionError } from '../src/template-selection.js';
-import { compileMessageTemplate } from '../src/console-config.js';
+import { compileMessageTemplate, templateSchema } from '../src/console-config.js';
 
 describe('learning literal SMS fields', () => {
   it('preserves Arabic text and punctuation while capturing future values', () => {
@@ -61,7 +61,7 @@ describe('message arrival dates in literal SMS templates', () => {
   ] as const)('retains arrival time when the content contains %s', async (date, dateFormat) => {
     const { matchMessageTemplate } = await import('../src/console-config.js');
     const tx = matchMessageTemplate(
-      {
+      templateSchema.parse({
         id: 'date-test',
         name: 'Receipt',
         bank: 'sab',
@@ -69,11 +69,22 @@ describe('message arrival dates in literal SMS templates', () => {
         pattern: 'Paid {amount} at {date}',
         dateFormat,
         enabled: true,
-      },
+      }),
       `Paid 25 at ${date}`,
       '2026-11-05T12:00:12.345Z',
       'sab',
     );
     expect(tx?.occurredAt).toBe('2026-11-05T15:00:12.345+03:00');
+  });
+  it('discards obsolete date format settings when an existing template is saved', () => {
+    const template = templateSchema.parse({
+      id: 'legacy-date',
+      name: 'Receipt',
+      bank: 'sab',
+      kind: 'purchase',
+      pattern: 'Paid {amount} at {date}',
+      dateFormat: 'd/M/yy H:mm',
+    });
+    expect(template).not.toHaveProperty('dateFormat');
   });
 });

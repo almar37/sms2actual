@@ -4,6 +4,7 @@ import { EventStore } from '../src/db.js';
 import { Processor } from '../src/processor.js';
 import type { ActualAdapter, AiSuggestion, Enricher, ResolvedConfig } from '../src/types.js';
 import { merchantKey } from '../src/merchant-resolver.js';
+import { ConsoleConfig } from '../src/console-config.js';
 
 const stores: EventStore[] = [];
 afterEach(() => {
@@ -214,6 +215,125 @@ describe('processor enrichment', () => {
 
     expect(imported[0]).toMatchObject({ payee_name: 'Sample Books', category: 'shopping' });
     expect(store.enrichmentAttempts(id).at(-1)?.status).toBe('history_hit');
+  });
+
+  it('provides confirmed merchant phrases and eligible defaults to AI without copying the catalog into logs', async () => {
+    const { store, enricher, processor, id } = setup(null);
+    const saved = store.merchants.save(undefined, 'Sample Books', ['SAMPLE BK'], 'shopping');
+    const other = store.merchants.save(undefined, 'Other Books', ['OTHER BK'], 'ineligible');
+    store.merchants.observe('Unconfirmed Business');
+
+    await processor.tick();
+
+    expect(enricher.enrich).toHaveBeenCalledWith(
+      expect.objectContaining({
+        merchants: expect.arrayContaining([
+          {
+            id: saved.id,
+            payee: 'Sample Books',
+            identifiers: ['SAMPLE BK'],
+            categoryId: 'shopping',
+          },
+          { id: other.id, payee: 'Other Books', identifiers: ['OTHER BK'] },
+        ]),
+      }),
+    );
+    const request = vi.mocked(enricher.enrich).mock.calls[0]![0];
+    expect(request.merchants).toHaveLength(2);
+    expect(
+      store
+        .enrichmentAttempts(id)
+        .every((attempt) => !JSON.parse(attempt.details).request?.merchants),
+    ).toBe(true);
+  });
+
+  it('keeps an AI category unconfirmed when supplying a confirmed merchant name', async () => {
+    const { store, enricher, processor } = setup(null);
+    store.merchants.record({
+      identifier: 'SAMPLE BK',
+      payee: 'Sample Books',
+      source: 'local',
+      at: '2026-08-01T00:00:00Z',
+    });
+    store.merchants.record({
+      identifier: 'SAMPLE BK',
+      payee: 'Sample Books',
+      categoryId: 'shopping',
+      source: 'ai',
+      at: '2026-08-02T00:00:00Z',
+    });
+    const merchant = store.merchants.find('SAMPLE BK')!;
+    expect(merchant).toMatchObject({ name_confirmed: 1, category_priority: 1 });
+
+    await processor.tick();
+
+    expect(vi.mocked(enricher.enrich).mock.calls[0]![0].merchants).toEqual([
+      { id: merchant.id, payee: 'Sample Books', identifiers: ['SAMPLE BK'] },
+    ]);
+  });
+
+  it('uses a managed merchant phrase with the category supplied by its message template', async () => {
+    const { store, imported, actual, enricher, config } = setup(null);
+    store.merchants.save(undefined, 'My Store', ['Example'], 'other');
+    const settings = new ConsoleConfig(store, 'test-secret');
+    settings.set('templates', [
+      {
+        id: 'purchases',
+        name: 'Purchases',
+        bank: 'sab',
+        kind: 'purchase',
+        pattern: 'SAB purchase Card **{suffix} Amount SAR {amount} at {merchant} on {date}',
+        categoryId: 'shopping',
+        enabled: true,
+      },
+    ]);
+    const processor = new Processor(store, actual, enricher, config, 5, 0.7, undefined, settings);
+
+    await processor.tick();
+
+    expect(imported[0]).toMatchObject({ payee_name: 'My Store', category: 'shopping' });
+    expect(enricher.enrich).not.toHaveBeenCalled();
+  });
+
+  it('uses receipt time and preserves the chosen merchant when importing a reviewed transaction', async () => {
+    const { store, imported, processor, id } = setup({
+      payee: 'AI Business',
+      categoryId: 'shopping',
+      confidence: 0.99,
+      reason: 'business',
+    });
+    store.db.exec('CREATE TABLE console_overrides(event_id TEXT PRIMARY KEY,value TEXT NOT NULL)');
+    store.db.prepare('INSERT INTO console_overrides VALUES(?,?)').run(
+      id,
+      JSON.stringify({
+        accountId: 'account-id',
+        merchant: 'Reviewed Business',
+        merchantId: 'selected-id',
+        transaction: {
+          bank: 'sab',
+          kind: 'purchase',
+          accountAlias: '5202',
+          amountCents: -2500,
+          feeCents: 0,
+          payee: 'Reviewed Business',
+          occurredAt: '2020-01-01T01:00:00+03:00',
+          note: 'Reviewed',
+        },
+      }),
+    );
+
+    await processor.tick();
+
+    expect(imported[0]).toMatchObject({
+      payee_name: 'Reviewed Business',
+      category: 'shopping',
+      date: '2026-08-22',
+    });
+    expect(JSON.parse(store.get(id)!.parsed!).occurredAt).toBe('2026-08-22T10:10:30.000+03:00');
+    expect(JSON.parse(store.enrichmentAttempts(id).at(-1)!.details)).toMatchObject({
+      payeeApplied: false,
+      payeeReason: 'reviewed_name_preserved',
+    });
   });
 
   it('applies a confident merchant name with AI provenance and keeps independent history evidence', async () => {

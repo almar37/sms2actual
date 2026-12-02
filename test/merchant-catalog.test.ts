@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { EventStore } from '../src/db.js';
+import { matchingMerchantId } from '../src/merchant-catalog.js';
 import { MerchantResolver } from '../src/merchant-resolver.js';
 
 const stores: EventStore[] = [];
@@ -18,6 +19,89 @@ const memory = () => {
 };
 
 describe('shared merchants', () => {
+  it('matches managed phrases anywhere and prefers the longest saved phrase over observed descriptions', () => {
+    const s = memory();
+    s.merchants.observe('AMAZON SA RIYADH');
+    const general = s.merchants.save(undefined, 'Amazon', ['Amazon'], 'shopping');
+    const fresh = s.merchants.save(undefined, 'Amazon Fresh', ['AMAZON FRESH'], 'food');
+    expect(s.merchants.find('POS amazon-sa Riyadh')?.id).toBe(general.id);
+    expect(s.merchants.find('POS Amazon-Fresh Riyadh')?.id).toBe(fresh.id);
+    expect(s.merchants.list()).toHaveLength(3);
+    expect(new MerchantResolver(s, {} as never, {} as never).lookup('POS AMAZON SA')).toMatchObject(
+      {
+        payee: 'Amazon',
+        category_id: 'shopping',
+      },
+    );
+  });
+  it('keeps automatic descriptions exact until their phrases are managed', () => {
+    const s = memory();
+    for (const name of ['Go', 'Golden bakery']) s.merchants.observe(name);
+    expect(s.merchants.list()).toHaveLength(2);
+    expect(s.merchants.find('Golden bakery')?.payee).toBe('Golden bakery');
+    expect(s.merchants.find('Go city')).toBeUndefined();
+    const reviewed = s.merchants.review(undefined, 'Coffee', 'food');
+    expect(s.merchants.find('Coffee shop')).toBeUndefined();
+    expect(s.merchants.find('Coffee')?.id).toBe(reviewed.id);
+    s.merchants.save(reviewed.id, reviewed.payee, reviewed.identifiers, 'food');
+    expect(s.merchants.find('Coffee shop')?.id).toBe(reviewed.id);
+  });
+  it('uses identical deterministic tie ordering for stored and prospective merchant rules', () => {
+    const s = memory();
+    const second = s.merchants.save(undefined, 'Other', ['CCC'], 'shopping');
+    const first = s.merchants.save(undefined, 'First', ['AAA'], 'food');
+    const name = 'CCC AAA';
+    expect(s.merchants.find(name)?.id).toBe(first.id);
+    expect(matchingMerchantId(name, s.merchants.list())).toBe(first.id);
+    expect(
+      matchingMerchantId(name, [
+        { id: 'new-merchant', identifiers: ['AAA'], name_priority: 4 },
+        { ...second },
+      ]),
+    ).toBe('new-merchant');
+  });
+  it('retains exact suppression for observed names and phrase suppression for managed rules', () => {
+    const s = memory();
+    s.merchants.observe('Go');
+    s.merchants.delete(s.merchants.find('Go')!.id);
+    s.merchants.observe('Go');
+    expect(s.merchants.find('Go')).toBeUndefined();
+    s.merchants.observe('Golden bakery');
+    expect(s.merchants.find('Golden bakery')?.payee).toBe('Golden bakery');
+    const managed = s.merchants.save(undefined, 'Coffee', ['COFFEE POS'], 'food');
+    s.merchants.delete(managed.id);
+    s.merchants.observe('COFFEE POS RIYADH');
+    expect(s.merchants.find('COFFEE POS RIYADH')).toBeUndefined();
+  });
+  it('reports the conflicting phrase and owner before changing either merchant', () => {
+    const s = memory();
+    const first = s.merchants.save(undefined, 'First', ['POS ONE'], 'food');
+    const second = s.merchants.save(undefined, 'Second', ['POS TWO'], 'shopping');
+    const before = s.merchants.list();
+    expect(() => s.merchants.save(first.id, 'Second', ['POS ONE', 'pos-two'], 'food')).toThrow(
+      'Identifying phrase “pos-two” already belongs to merchant “Second”.',
+    );
+    expect(s.merchants.list()).toEqual(before);
+    expect(s.merchants.save(first.id, 'Second', ['POS ONE'], 'shopping').identifiers).toEqual([
+      'POS ONE',
+      'POS TWO',
+    ]);
+    expect(s.merchants.get(second.id)).toBeUndefined();
+  });
+  it('learns review category corrections while preserving managed phrase ownership', () => {
+    const s = memory();
+    const merchant = s.merchants.save(undefined, 'Coffee', ['COFFEE POS'], 'shopping');
+    const reviewed = s.merchants.review(merchant.id, merchant.payee, 'food');
+    expect(reviewed).toMatchObject({
+      identifiers: ['COFFEE POS'],
+      name_priority: 4,
+      category_id: 'food',
+    });
+    s.merchants.resetHistory();
+    expect(s.merchants.find('COFFEE POS RIYADH')?.category_id).toBe('food');
+    expect(s.merchants.review(merchant.id, merchant.payee).category_id).toBe('food');
+  });
+
   it('shares all identifiers, name and category across accounts and combines same-name merchants', () => {
     const s = memory();
     const first = s.merchants.save(

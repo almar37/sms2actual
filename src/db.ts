@@ -41,14 +41,6 @@ export interface MerchantMapping {
   updated_at: string;
   review_reason?: string | null;
 }
-export interface MerchantProfile {
-  account_id: string;
-  merchant_key: string;
-  merchant: string;
-  payee: string;
-  renamed: number;
-  updated_at: string;
-}
 export interface MerchantKeyRepair {
   account_id: string;
   original_key: string;
@@ -527,9 +519,6 @@ export class EventStore {
         .prepare('UPDATE transfers SET matched_event_id=? WHERE event_id=?')
         .run(eventId, matched);
   }
-  purge(days: number) {
-    void days;
-  }
   recordEnrichment(eventId: string, status: string, details: unknown) {
     const now = new Date().toISOString();
     this.db.transaction(() => {
@@ -604,34 +593,9 @@ export class EventStore {
       | 'updated_at'
     >[];
   }
-  merchantProfile(accountId: string, merchant: string): MerchantProfile | undefined {
-    return this.db
-      .prepare('SELECT * FROM merchant_profiles WHERE account_id=? AND merchant_key=?')
-      .get(accountId, merchantKey(merchant)) as MerchantProfile | undefined;
-  }
-  observeMerchant(accountId: string, merchant: string) {
+  observeMerchant(merchant: string) {
     if (merchantReviewReason(merchant)) return;
     this.merchants.observe(merchant);
-    this.db
-      .prepare(
-        'INSERT OR IGNORE INTO merchant_profiles(account_id,merchant_key,merchant,payee,updated_at) VALUES(?,?,?,?,?)',
-      )
-      .run(accountId, merchantKey(merchant), merchant, merchant, new Date().toISOString());
-  }
-  saveMerchantName(accountId: string, merchant: string, payee: string) {
-    const existing = this.merchants.find(merchant);
-    this.merchants.save(
-      existing?.id,
-      payee,
-      existing?.identifiers ?? [merchant],
-      existing?.category_id ?? null,
-    );
-    this.db
-      .prepare(
-        `INSERT INTO merchant_profiles(account_id,merchant_key,merchant,payee,renamed,updated_at) VALUES(?,?,?,?,1,?)
-      ON CONFLICT(account_id,merchant_key) DO UPDATE SET merchant=excluded.merchant,payee=excluded.payee,renamed=1,updated_at=excluded.updated_at`,
-      )
-      .run(accountId, merchantKey(merchant), merchant, payee, new Date().toISOString());
   }
   /** Recover exact descriptions for existing imports without changing their immutable parsed data. */
   seedMerchantProfiles(accounts: import('./types.js').ResolvedAccount[]) {
@@ -649,11 +613,16 @@ export class EventStore {
             { value: string } | undefined)
         : undefined;
       const override = overrideRow
-        ? (JSON.parse(overrideRow.value) as { accountId?: string; merchant?: string })
+        ? (JSON.parse(overrideRow.value) as {
+            accountId?: string;
+            merchant?: string;
+            merchantId?: string;
+          })
         : undefined;
+      if (override?.merchantId) continue;
       try {
         const accountId = override?.accountId ?? resolveAccount(accounts, tx)?.id;
-        if (accountId) this.observeMerchant(accountId, override?.merchant ?? tx.payee);
+        if (accountId) this.observeMerchant(override?.merchant ?? tx.payee);
       } catch {
         /* Ambiguous routes cannot establish merchant identity. */
       }

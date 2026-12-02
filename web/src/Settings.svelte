@@ -25,7 +25,7 @@
     revealingKey = $state(false);
   let checkpoint = $state<{ date: number; rowId: number } | null>(null),
     checkpointMode = $state('now'),
-    checkpointDate = $state(localDateInput(new Date().toISOString(), true)),
+    checkpointDate = $state(localDateInput(new Date().toISOString())),
     checkpointLoading = $state(true),
     checkpointLoaded = $state(false),
     checkpointBusy = $state(false);

@@ -1560,6 +1560,144 @@ describe('console financial safeguards', () => {
     expect(response.json()).toMatchObject({ sourceAccountId: null, reviewDraft: { bank: 'sab' } });
     await app.close();
   });
+  it('selects a saved merchant without changing the original descriptor owner or its phrases', async () => {
+    const { app, headers, store, processor, imports } = await server();
+    const merchant = store.merchants.save(undefined, 'Favorite Bakery', ['BAKERY PAY'], null);
+    store.observeMerchant('Original shop');
+    const original = store.merchants.find('Original shop')!;
+    const { id } = store.enqueue({
+      sender: 'SAB',
+      message: 'Unknown bakery payment',
+      receivedAt: now,
+    });
+    store.update(id, 'needs_review');
+    const detail = await app.inject({ url: `/api/console/events/${id}`, headers });
+    expect(detail.json().merchantOptions).toContainEqual(
+      expect.objectContaining({ id: merchant.id, identifiers: ['BAKERY PAY'] }),
+    );
+    const response = await app.inject({
+      method: 'POST',
+      url: `/api/console/events/${id}/action`,
+      headers,
+      payload: {
+        kind: 'purchase',
+        accountId: 'checking',
+        amountCents: 2500,
+        payee: 'BAKERY PAY',
+        merchantId: merchant.id,
+        categoryId: 'food',
+        occurredAt: now,
+      },
+    });
+    expect(response.statusCode, response.body).toBe(200);
+    await processor.tick();
+    expect(imports).toHaveBeenCalledWith('checking', [
+      expect.objectContaining({ payee_name: 'Favorite Bakery', category: 'food' }),
+    ]);
+    expect(store.merchants.get(merchant.id)).toMatchObject({
+      identifiers: ['BAKERY PAY'],
+      category_id: 'food',
+      name_priority: 4,
+    });
+    expect(store.merchants.get(original.id)).toMatchObject({
+      payee: 'Original shop',
+      identifiers: ['Original shop'],
+    });
+    const list = await app.inject({ url: '/api/console/merchants', headers });
+    expect(
+      list.json().merchants.filter((entry: { payee: string }) => entry.payee === 'Favorite Bakery'),
+    ).toHaveLength(1);
+    await app.close();
+  });
+  it('keeps an imported transaction uncategorized when saving notes beside a saved merchant default', async () => {
+    const { app, headers, store, actual } = await server();
+    const merchant = store.merchants.save(undefined, 'Known Store', ['STORE'], 'food');
+    actual.transactions = async (accountId) =>
+      accountId === 'checking'
+        ? [
+            {
+              id: 'known-import',
+              accountId,
+              date: '2026-11-05',
+              amount: -2500,
+              payeeName: 'Known Store',
+            },
+          ]
+        : [];
+    const updates = vi.fn(async () => {});
+    actual.updateTransactions = updates;
+    const { id } = store.enqueue({ sender: 'SAB', message: 'Known SMS', receivedAt: now });
+    store.update(id, 'imported', {
+      actualTransactionId: 'known-import',
+      parsed: {
+        bank: 'sab',
+        kind: 'purchase',
+        accountAlias: '1234',
+        amountCents: -2500,
+        feeCents: 0,
+        payee: 'Known Store',
+        occurredAt: now,
+        note: '',
+        importCategoryId: null,
+      },
+    });
+    const detail = await app.inject({ url: `/api/console/events/${id}`, headers });
+    const response = await app.inject({
+      method: 'POST',
+      url: `/api/console/events/${id}/action`,
+      headers,
+      payload: {
+        kind: 'purchase',
+        accountId: 'checking',
+        amountCents: 2500,
+        payee: merchant.payee,
+        merchantId: merchant.id,
+        categoryId: '',
+        occurredAt: now,
+        notes: 'Reviewed notes',
+        actualRevision: detail.json().actualSync.revision,
+      },
+    });
+    expect(response.statusCode, response.body).toBe(200);
+    expect(updates).toHaveBeenCalledWith([
+      expect.objectContaining({ id: 'known-import', categoryId: null, notes: 'Reviewed notes' }),
+    ]);
+    expect(store.merchants.get(merchant.id)?.category_id).toBe('food');
+    await app.close();
+  });
+  it('creates an uncategorized exact merchant from a new Inbox name', async () => {
+    const { app, headers, store, processor, imports } = await server();
+    const { id } = store.enqueue({
+      sender: 'SAB',
+      message: 'Unknown new merchant payment',
+      receivedAt: now,
+    });
+    store.update(id, 'needs_review');
+    const response = await app.inject({
+      method: 'POST',
+      url: `/api/console/events/${id}/action`,
+      headers,
+      payload: {
+        kind: 'purchase',
+        accountId: 'checking',
+        amountCents: 1200,
+        payee: 'New Market',
+        occurredAt: '2026-01-01T00:00:00Z',
+      },
+    });
+    expect(response.statusCode, response.body).toBe(200);
+    await processor.tick();
+    expect(store.merchants.find('New Market')).toMatchObject({
+      payee: 'New Market',
+      category_id: null,
+      name_priority: 3,
+    });
+    expect(store.merchants.find('New Market Riyadh')).toBeUndefined();
+    expect(imports).toHaveBeenCalledWith('checking', [
+      expect.objectContaining({ payee_name: 'New Market', date: '2026-11-05' }),
+    ]);
+    await app.close();
+  });
   it('separates the principal and fee for a manually reviewed transfer', async () => {
     const { app, headers, store, processor, imports } = await server();
     const { id } = store.enqueue({
@@ -1646,7 +1784,10 @@ describe('console financial safeguards', () => {
       notes: 'Water bill\nNovember 2026',
       targetAccountId: null,
     });
-    expect(store.mapping('checking', 'water provider')).toMatchObject({ category_id: 'food' });
+    expect(store.merchants.find('Water Provider')).toMatchObject({
+      category_id: 'food',
+      name_priority: 3,
+    });
     if (kind === 'transfer_out') {
       const next = store.enqueue({
         sender: 'SAB',
@@ -2183,10 +2324,10 @@ describe('merchant identifiers and preferred names', () => {
       receivedAt: now,
     }).id;
     await processor.tick();
-    expect(store.merchantProfile('checking', 'COFFEE-HOUSE')).toMatchObject({
-      merchant: 'COFFEE-HOUSE',
+    expect(store.merchants.find('COFFEE-HOUSE')).toMatchObject({
+      identifiers: ['COFFEE-HOUSE'],
       payee: 'COFFEE-HOUSE',
-      renamed: 0,
+      name_confirmed: 0,
     });
     const list = (await app.inject({ url: '/api/console/merchants', headers })).json().merchants;
     expect(list).toContainEqual(
@@ -2216,6 +2357,26 @@ describe('merchant identifiers and preferred names', () => {
     expect(JSON.parse(store.get(id)!.parsed!).payee).toBe('COFFEE-HOUSE');
     await app.close();
   });
+  it('rejects a duplicate identifying phrase with its merchant owner before contacting Actual', async () => {
+    const { app, headers, store, actual } = await server();
+    store.merchants.save(undefined, 'First merchant', ['FIRST POS'], 'food');
+    const sync = vi.spyOn(actual, 'sync');
+    actual.updatePayees = vi.fn(async () => {});
+    const response = await app.inject({
+      method: 'PUT',
+      url: '/api/console/merchants',
+      headers,
+      payload: { payee: 'Second merchant', identifiers: ['first-pos'], categoryId: 'food' },
+    });
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error).toBe(
+      'Identifying phrase “first-pos” already belongs to merchant “First merchant”.',
+    );
+    expect(actual.updatePayees).not.toHaveBeenCalled();
+    expect(sync).not.toHaveBeenCalled();
+    expect(store.merchants.list()).toHaveLength(1);
+    await app.close();
+  });
   it('updates only ordinary service-imported payees across accounts', async () => {
     const { app, headers, actual, store } = await server();
     actual.updatePayees = vi.fn(async () => {});
@@ -2223,7 +2384,7 @@ describe('merchant identifiers and preferred names', () => {
       {
         id: 'own',
         importedId: 'sms:one',
-        importedPayee: 'COFFEE-HOUSE',
+        importedPayee: 'POS COFFEE-HOUSE RIYADH',
         payeeName: 'Old',
         accountId: 'checking',
         date: '2026-11-05',
@@ -2255,7 +2416,7 @@ describe('merchant identifiers and preferred names', () => {
       {
         id: 'credit-entry',
         importedId: 'sms:credit',
-        importedPayee: 'COFFEE TERMINAL',
+        importedPayee: 'COFFEE TERMINAL RIYADH',
         payeeName: 'Old name',
         accountId: 'credit',
         date: '2026-11-05',
@@ -2296,7 +2457,8 @@ describe('merchant identifiers and preferred names', () => {
 });
 
 describe('learn unsupported SMS formats', () => {
-  const message = 'Receipt shop=Coffee; charged=25.50 SAR; card=1234; available=900.00';
+  const message =
+    'Receipt shop=Coffee; charged=25.50 SAR; card=1234; available=900.00; date=2026-01-02 01:23';
   const selections = {
     merchant: { value: 'Coffee' },
     amount: { value: '25.50' },
@@ -2321,8 +2483,10 @@ describe('learn unsupported SMS formats', () => {
     });
     expect(response.statusCode, response.body).toBe(200);
     expect(settings.templates()[0]?.pattern).toBe(
-      'Receipt shop={merchant}; charged={amount} SAR; card={suffix}; available={balance}',
+      'Receipt shop={merchant}; charged={amount} SAR; card={suffix}; available={balance}; date={date}',
     );
+    expect(settings.templates()[0]?.receivedAt).toBe(now);
+    expect(response.json().transaction.occurredAt).toBe('2026-11-05T10:00:00.000+03:00');
     await processor.tick();
     expect(store.get(id)?.status).toBe('imported');
     expect(imports.mock.calls[0]?.[1][0]).toMatchObject({
@@ -2330,20 +2494,22 @@ describe('learn unsupported SMS formats', () => {
       imported_payee: 'Coffee',
       category: 'food',
     });
-    store.saveMerchantName('checking', 'Bakery', 'My bakery');
+    store.merchants.save(undefined, 'My bakery', ['Bakery'], null);
     store.enqueue({
       sender: 'SAB',
       message: message
         .replace('Coffee', 'Bakery')
         .replace('25.50', '40.00')
-        .replace('900.00', '860.00'),
-      receivedAt: now,
+        .replace('900.00', '860.00')
+        .replace('2026-01-02 01:23', '2026-01-03 02:34'),
+      receivedAt: '2026-11-06T00:10:00+03:00',
     });
     await processor.tick();
     expect(imports.mock.calls.at(-1)?.[1][0]).toMatchObject({
       amount: -4000,
       payee_name: 'My bakery',
       category: 'food',
+      date: '2026-11-06',
     });
     expect(imports).toHaveBeenCalledTimes(2);
     await app.close();

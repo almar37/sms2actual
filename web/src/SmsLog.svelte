@@ -1,7 +1,7 @@
 <script lang="ts">
   import { modal } from './modal.js';
   import { onMount } from 'svelte';
-  import { api, money, when, actions, localDateInput, localDateIso } from './api.js';
+  import { api, money, when, actions } from './api.js';
   import Icon from './Icon.svelte';
   import LearnFormat from './LearnFormat.svelte';
   let {
@@ -19,7 +19,8 @@
     error = $state(''),
     busy = $state(false),
     selected = $state<any>(null),
-    form = $state<any>({});
+    form = $state<any>({}),
+    reviewError = $state('');
   let deletion = $state<any>(null),
     deletionPlan = $state<any>(null),
     deletionLoading = $state(false),
@@ -79,6 +80,59 @@
       deletionBusy = false;
     }
   }
+  interface MerchantOption {
+    id: string;
+    payee: string;
+    identifiers: string[];
+    category_id: string | null;
+  }
+  let merchants = $state<MerchantOption[]>([]),
+    merchantOpen = $state(false),
+    merchantIndex = $state(-1);
+  const merchantSuggestions = $derived.by(() => {
+    const query = String(form.payee ?? '')
+      .normalize('NFKC')
+      .trim()
+      .toLocaleLowerCase();
+    return merchants.filter((merchant) =>
+      [merchant.payee, ...merchant.identifiers].some((value) =>
+        value.normalize('NFKC').toLocaleLowerCase().includes(query),
+      ),
+    );
+  });
+  function chooseMerchant(merchant: MerchantOption) {
+    form.payee = merchant.payee;
+    form.merchantId = merchant.id;
+    if (!linkedTransfer) form.categoryId = merchant.category_id ?? '';
+    merchantOpen = false;
+    merchantIndex = -1;
+  }
+  function merchantKeydown(event: KeyboardEvent) {
+    if (event.key === 'Escape' && merchantOpen) {
+      event.preventDefault();
+      event.stopPropagation();
+      merchantOpen = false;
+    } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      merchantOpen = true;
+      merchantIndex = Math.max(
+        0,
+        Math.min(
+          merchantSuggestions.length - 1,
+          merchantIndex + (event.key === 'ArrowDown' ? 1 : -1),
+        ),
+      );
+      document
+        .getElementById('merchant-option-' + merchantIndex)
+        ?.scrollIntoView({ block: 'nearest' });
+    } else if (event.key === 'Enter' && merchantOpen && merchantIndex >= 0) {
+      const merchant = merchantSuggestions[merchantIndex];
+      if (merchant) {
+        event.preventDefault();
+        chooseMerchant(merchant);
+      }
+    }
+  }
   let searchTimer: ReturnType<typeof setTimeout>;
   const transfer = $derived(['transfer_in', 'transfer_out', 'card_payment'].includes(form.kind));
   const linkedTransfer = $derived(transfer && Boolean(form.targetAccountId));
@@ -130,6 +184,10 @@
   async function open(id: string) {
     try {
       selected = await api('/api/console/events/' + encodeURIComponent(id));
+      merchants = selected.merchantOptions;
+      reviewError = '';
+      merchantOpen = false;
+      merchantIndex = -1;
       const tx = selected.parsed ?? selected.reviewDraft;
       form = {
         kind: tx?.kind ?? '',
@@ -139,10 +197,10 @@
             ? Math.abs(tx.principalCents ?? tx.amountCents) / 100
             : '',
         fee: (tx?.feeCents ?? 0) / 100,
-        payee: tx?.payee ?? '',
+        payee: selected.merchant?.payee ?? tx?.payee ?? '',
+        merchantId: selected.merchant?.id ?? '',
         categoryId: selected.categoryId ?? '',
         targetAccountId: selected.targetAccountId ?? '',
-        date: localDateInput(tx?.occurredAt ?? selected.input.receivedAt),
         notes: selected.notes,
       };
       if (selected.actualSync?.form) {
@@ -156,7 +214,7 @@
           payee: current.payee,
           categoryId: current.categoryId ?? '',
           targetAccountId: current.targetAccountId ?? '',
-          date: localDateInput(current.occurredAt),
+          merchantId: merchants.find((merchant) => merchant.payee === current.payee)?.id ?? '',
           notes: current.notes,
         };
       }
@@ -167,6 +225,7 @@
   async function submit(event: SubmitEvent) {
     event.preventDefault();
     busy = true;
+    reviewError = '';
     try {
       const saved = await api(
         '/api/console/events/' + encodeURIComponent(selected.id) + '/action',
@@ -176,9 +235,13 @@
           amountCents: Math.round(Number(form.amount) * 100),
           feeCents: transfer ? Math.round(Number(form.fee) * 100) : 0,
           payee: form.payee,
-          categoryId: !linkedTransfer && form.categoryId ? form.categoryId : undefined,
+          merchantId: form.merchantId || undefined,
+          categoryId: !linkedTransfer ? form.categoryId : undefined,
           targetAccountId: transfer && form.targetAccountId ? form.targetAccountId : undefined,
-          occurredAt: localDateIso(form.date),
+          occurredAt:
+            selected.input?.receivedAt ??
+            selected.actualSync?.form?.occurredAt ??
+            selected.parsed?.occurredAt,
           notes: form.notes,
           actualRevision: selected.actualSync?.revision,
         },
@@ -191,7 +254,7 @@
       );
       await load();
     } catch (e) {
-      notify((e as Error).message);
+      reviewError = (e as Error).message;
     } finally {
       busy = false;
     }
@@ -377,7 +440,9 @@
             >{when(selected.input?.receivedAt)}</small
           >
         </div>
-        <p dir="auto">{selected.input?.message}</p>
+        {#if selected.status !== 'unsupported_format'}<p dir="auto">
+            {selected.input?.message}
+          </p>{/if}
       </div>
       <div class="detail-meta">
         <span
@@ -489,15 +554,68 @@
                     ? 'Fees use your Bank Fees category.'
                     : 'Fees use the same category as this transaction.'}</small
                 >{/if}</label
-            ><label class="full"
-              >{form.kind === 'transfer_in' ? 'Payer' : 'Payee / merchant'}<input
+            >
+            <div class="full merchant-picker">
+              <label for="review-merchant"
+                >{form.kind === 'transfer_in' ? 'Payer' : 'Payee / merchant'}</label
+              >
+              <input
+                id="review-merchant"
+                role="combobox"
+                aria-autocomplete="list"
+                aria-expanded={merchantOpen}
+                aria-controls="merchant-options"
+                aria-activedescendant={merchantOpen && merchantIndex >= 0
+                  ? 'merchant-option-' + merchantIndex
+                  : undefined}
+                aria-describedby="merchant-help"
+                autocomplete="off"
                 bind:value={form.payee}
                 maxlength="100"
                 required={form.kind !== 'transfer_in'}
-              />{#if form.kind === 'transfer_in'}<small
-                  >Leave empty when the message does not identify the payer.</small
-                >{/if}</label
-            >{#if transfer}<label class="full"
+                onfocus={() => (merchantOpen = true)}
+                onblur={() => (merchantOpen = false)}
+                oninput={() => {
+                  if (form.merchantId && !linkedTransfer) form.categoryId = '';
+                  form.merchantId = '';
+                  merchantOpen = true;
+                  merchantIndex = -1;
+                }}
+                onkeydown={merchantKeydown}
+              />
+              {#if merchantOpen}
+                <div
+                  id="merchant-options"
+                  role="listbox"
+                  aria-label="Saved merchants"
+                  class="merchant-options"
+                >
+                  {#each merchantSuggestions as merchant, index (merchant.id)}
+                    <button
+                      id={'merchant-option-' + index}
+                      type="button"
+                      role="option"
+                      aria-selected={form.merchantId === merchant.id || merchantIndex === index}
+                      tabindex="-1"
+                      onpointerdown={(event) => event.preventDefault()}
+                      onclick={() => chooseMerchant(merchant)}
+                      ><strong>{merchant.payee}</strong><small
+                        >{merchant.identifiers.join(' · ')}</small
+                      ></button
+                    >
+                  {/each}
+                  {#if !merchantSuggestions.length}<p>
+                      No saved merchant matches. Save to create this merchant.
+                    </p>{/if}
+                </div>
+              {/if}
+              <small id="merchant-help"
+                >{form.kind === 'transfer_in'
+                  ? 'Search saved merchants or enter a new payer. Leave empty when unidentified.'
+                  : 'Search saved names and identifying phrases, or enter a new merchant.'}</small
+              >
+            </div>
+            {#if transfer}<label class="full"
                 >{form.kind === 'transfer_in' ? 'Payer account' : 'Payee account'}<select
                   bind:value={form.targetAccountId}
                   ><option value="">External / unknown account</option
@@ -518,18 +636,22 @@
                     >{/each}</select
                 ></label
               >{/if}<label class="full"
-              >Transaction date and time<input
-                type="datetime-local"
-                bind:value={form.date}
-                required
-              /><small>Uses your device’s time zone.</small></label
+              >SMS arrival date and time<input
+                value={selected.input?.receivedAt || selected.parsed?.occurredAt
+                  ? new Date(
+                      selected.input?.receivedAt ?? selected.parsed.occurredAt,
+                    ).toLocaleString()
+                  : ''}
+                readonly
+              /></label
             >
             <label class="full"
               >Notes<textarea bind:value={form.notes} maxlength="4000" rows="3"></textarea></label
             >
           </div>
+          {#if reviewError}<div class="error" role="alert">{reviewError}</div>{/if}
           <div class="form-actions">
-            <button type="button" onclick={makeTemplate}
+            <button type="button" disabled={!selected.input?.message} onclick={makeTemplate}
               ><Icon name="templates" size={16} />Save as template</button
             ><button
               class="primary"
@@ -646,3 +768,55 @@
       </div>
     </form>
   </dialog>{/if}
+
+<style>
+  .merchant-picker {
+    position: relative;
+    margin-bottom: 20px;
+  }
+  .merchant-picker label {
+    margin-bottom: 8px;
+  }
+  .merchant-picker > small {
+    display: block;
+    margin-top: 8px;
+    color: var(--muted);
+    font-size: 10px;
+  }
+  .merchant-options {
+    position: absolute;
+    z-index: 2;
+    top: 68px;
+    width: 100%;
+    max-height: 240px;
+    overflow-y: auto;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    box-shadow: 0 8px 20px rgb(0 0 0 / 12%);
+  }
+  .merchant-options button {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+    width: 100%;
+    padding: 10px 12px;
+    border: 0;
+    border-radius: 0;
+    text-align: start;
+  }
+  .merchant-options button[aria-selected='true'] {
+    background: var(--soft);
+  }
+  .merchant-options small {
+    color: var(--muted);
+    white-space: normal;
+  }
+  .merchant-options p {
+    margin: 0;
+    padding: 12px;
+    color: var(--muted);
+    font-size: 12px;
+  }
+</style>

@@ -9,7 +9,8 @@
     form = $state<any>(null),
     deleting = $state<any>(null),
     busy = $state(false),
-    error = $state('');
+    error = $state(''),
+    formError = $state('');
   const filtered = $derived(
     merchants.filter((m) =>
       (m.payee + ' ' + m.identifiers.join(' ')).toLowerCase().includes(search.toLowerCase()),
@@ -25,6 +26,7 @@
   async function save(event: SubmitEvent) {
     event.preventDefault();
     busy = true;
+    formError = '';
     try {
       const result = await api(
         '/api/console/merchants',
@@ -45,7 +47,7 @@
       );
       await load();
     } catch (e) {
-      notify((e as Error).message);
+      formError = (e as Error).message;
     } finally {
       busy = false;
     }
@@ -78,6 +80,7 @@
     }
   }
   function edit(m?: any) {
+    formError = '';
     form = m
       ? {
           id: m.id,
@@ -111,9 +114,9 @@
 </div>
 <div class="info-box subtle">
   <Icon name="ai" size={20} /><span
-    >Merchants are shared across all accounts and cards. Add every SMS spelling under one preferred
-    name. Saving the same preferred name combines merchants and their identifiers. Conflicting
-    categories need your review.</span
+    >Merchants are shared across all accounts and cards. An identifying phrase matches wherever it
+    appears in the parsed merchant name. Saving the same preferred name combines merchants and their
+    phrases.</span
   >
 </div>
 {#if error}<div class="error" role="alert">{error}</div>{/if}
@@ -132,9 +135,8 @@
     <table>
       <thead
         ><tr
-          ><th>Preferred name</th><th>SMS identifiers</th><th>Category</th><th>Learned from</th><th
-            >Last updated</th
-          ><th></th></tr
+          ><th>Preferred name</th><th>Identifying phrases</th><th>Category</th><th>Learned from</th
+          ><th>Last updated</th><th></th></tr
         ></thead
       ><tbody
         >{#each filtered as m (m.id)}<tr
@@ -224,16 +226,18 @@
       >
     </div>
     <form class="panel-body" onsubmit={save}>
+      {#if formError}<div class="error" role="alert">{formError}</div>{/if}
       <label
-        >SMS identifiers<textarea
+        >Identifying phrases<textarea
           bind:value={form.identifiers}
           rows="4"
           required
           oninput={(e) => {
             if (!form.customName) form.payee = e.currentTarget.value.split('\n')[0] ?? '';
           }}></textarea><small
-          >One identifier per line, exactly as it appears in the SMS. All identifiers use the same
-          preferred name and category.</small
+          >One phrase per line. A phrase matches anywhere in the parsed merchant name, ignoring case
+          and punctuation. The longest saved phrase wins when phrases overlap. Each phrase belongs
+          to one merchant.</small
         ></label
       ><label
         >Preferred name / payee<input

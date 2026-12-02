@@ -8,7 +8,8 @@
     form = $state<any>({}),
     sample = $state(''),
     sender = $state(''),
-    receivedAt = $state(new Date().toISOString()),
+    receivedAt = $state(''),
+    previewTime = $state(new Date().toISOString()),
     preview = $state<any>(null),
     parsedSample = $state<any>(null),
     busy = $state(false),
@@ -50,10 +51,11 @@
           categoryId: '',
           enabled: true,
         };
-    form.dateFormat ??= 'iso';
     flaggedText = (form.flaggedStrings ?? []).join('\n');
     sample = template?.sample ?? '';
     sender = template?.sender ?? '';
+    receivedAt = template?.receivedAt ?? '';
+    previewTime = new Date().toISOString();
     preview = null;
     parsedSample = null;
     error = '';
@@ -78,7 +80,12 @@
     busy = true;
     error = '';
     try {
-      parsedSample = await api('/api/console/parse', { message: sample, sender, receivedAt });
+      previewTime = new Date().toISOString();
+      parsedSample = await api('/api/console/parse', {
+        message: sample,
+        sender,
+        receivedAt: receivedAt || previewTime,
+      });
       if (parsedSample.type === 'transaction') {
         form.kind = parsedSample.transaction.kind;
         form.bank = parsedSample.transaction.bank;
@@ -121,6 +128,7 @@
         .filter(Boolean),
       categoryId: form.kind === 'ignored' ? undefined : form.categoryId || undefined,
       sample,
+      receivedAt: receivedAt || undefined,
       sender,
     };
   }
@@ -128,10 +136,11 @@
     busy = true;
     error = '';
     try {
+      previewTime = new Date().toISOString();
       preview = await api('/api/console/parse', {
         message: sample,
         sender,
-        receivedAt,
+        receivedAt: receivedAt || previewTime,
         template: payload(),
       });
     } catch (e) {
@@ -179,7 +188,7 @@
         form.bank = d.bank || form.bank;
         form.kind = d.kind;
         form.categoryId = d.categoryId || '';
-        receivedAt = d.receivedAt;
+        receivedAt = d.receivedAt ?? '';
       } catch {
         notify('Could not restore the draft. Paste a message to begin.');
       }
@@ -225,6 +234,8 @@
               rows="7"
               bind:value={sample}
               oninput={() => {
+                receivedAt = '';
+                previewTime = new Date().toISOString();
                 preview = null;
                 parsedSample = null;
               }}
@@ -232,6 +243,10 @@
               placeholder="Paste a real bank message here…"
               required></textarea></label
           >
+          <p class="muted small">
+            {receivedAt ? 'SMS arrival' : 'Preview time'}
+            {new Date(receivedAt || previewTime).toLocaleString()}
+          </p>
           <div class="button-row">
             <button type="button" disabled={busy || !sample || !sender} onclick={readSample}
               ><Icon name="search" size={16} />Read message</button
@@ -290,10 +305,12 @@
                 placeholder={'Purchase SAR {amount} at {merchant} card {suffix}'}></textarea></label
             >
             <div class="field-inserter">
-              <select aria-label="Field to insert" bind:value={selectedField}
-                >{#each fieldsForKind as field (field)}<option value={field}
-                    >{'{' + field + '}'}</option
-                  >{/each}</select
+              <label
+                >Replace selected text with<select bind:value={selectedField}
+                  >{#each fieldsForKind as field (field)}<option value={field}
+                      >{'{' + field + '}'}</option
+                    >{/each}</select
+                ></label
               ><button type="button" onclick={insertField}>Replace selection</button>
             </div>
             <small class="muted"

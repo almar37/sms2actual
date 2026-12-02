@@ -140,7 +140,7 @@ function fixture(fee = 0) {
   };
 }
 describe('message to Actual synchronization', () => {
-  it('loads current Actual fields and updates the same transaction without reimporting', async () => {
+  it('loads current Actual fields and updates the same transaction using SMS arrival time', async () => {
     const f = fixture();
     const before = await f.read();
     expect(before.form).toMatchObject({
@@ -169,12 +169,13 @@ describe('message to Actual synchronization', () => {
       amount: -94570,
       categoryId: 'travel',
       payeeName: 'Air Arabia',
-      date: '2026-11-08',
+      date: '2026-11-07',
       notes: 'Flight\nFamily visit',
     });
     expect(f.importTransactions).not.toHaveBeenCalled();
     expect(f.store.get(f.id)?.payload).toBe(raw);
     expect(JSON.parse(f.store.get(f.id)!.parsed!).importCategoryId).toBe('travel');
+    expect(JSON.parse(f.store.get(f.id)!.parsed!).occurredAt).toBe('2026-11-07T22:09:00.000+03:00');
     const reopened = await f.read();
     expect(reopened.form).toMatchObject({
       accountId: 'credit',
@@ -184,6 +185,65 @@ describe('message to Actual synchronization', () => {
     await f.save({ ...reopened.form, categoryId: undefined, notes: '' }, reopened.revision);
     expect(f.rows[0]).toMatchObject({ categoryId: undefined, notes: '' });
     expect(f.rows).toHaveLength(1);
+  });
+  it('uses arrival for a retained transaction whose stored and Actual dates differ', async () => {
+    const f = fixture();
+    f.store.update(f.id, 'imported', {
+      parsed: { ...f.tx, occurredAt: '2026-10-01T11:00:00+03:00' },
+    });
+    f.rows[0]!.date = '2026-10-02';
+    const before = await f.read();
+    expect(before.form.occurredAt).toBe('2026-11-07T22:09:00.000+03:00');
+    await f.save({ ...before.form, occurredAt: '2026-12-31T00:00:00Z' }, before.revision);
+    expect(f.rows[0]!.date).toBe('2026-11-07');
+  });
+  it('preserves the existing date for historical records without their receipt payload', async () => {
+    const f = fixture();
+    f.store.db.prepare('UPDATE events SET payload=NULL WHERE id=?').run(f.id);
+    f.rows[0]!.date = '2026-10-02';
+    const before = await f.read();
+    expect(before.form.occurredAt).toBe('2026-10-02T22:09:00.000+03:00');
+    await f.save({ ...before.form, occurredAt: '2026-12-31T00:00:00Z' }, before.revision);
+    expect(f.rows[0]!.date).toBe('2026-10-02');
+  });
+  it('updates only the selected merchant category and preserves management phrases', async () => {
+    const f = fixture();
+    f.store.observeMerchant(f.tx.payee);
+    const original = f.store.merchants.find(f.tx.payee)!;
+    const selected = f.store.merchants.save(undefined, 'Chosen Bakery', ['BAKERY'], 'bills');
+    const before = await f.read();
+    await f.save(
+      { ...before.form, payee: selected.payee, merchantId: selected.id, categoryId: 'travel' },
+      before.revision,
+    );
+    expect(f.rows[0]).toMatchObject({ payeeName: 'Chosen Bakery', categoryId: 'travel' });
+    expect(f.store.merchants.get(selected.id)).toMatchObject({
+      identifiers: ['BAKERY'],
+      category_id: 'travel',
+      name_priority: 4,
+    });
+    expect(f.store.merchants.get(original.id)).toMatchObject({
+      payee: f.tx.payee,
+      category_id: null,
+    });
+  });
+  it('keeps an unconfirmed AI merchant unchanged on a notes-only edit', async () => {
+    const f = fixture();
+    f.store.merchants.record({
+      identifier: 'Merchant edited in Actual',
+      payee: 'Merchant edited in Actual',
+      source: 'ai',
+      categoryId: 'travel',
+      at: now,
+    });
+    const merchant = f.store.merchants.find('Merchant edited in Actual')!;
+    const before = await f.read();
+    await f.save({ ...before.form, merchantId: merchant.id, notes: 'Extra note' }, before.revision);
+    expect(f.store.merchants.get(merchant.id)).toMatchObject({
+      source: 'ai',
+      name_confirmed: 0,
+      category_id: 'travel',
+    });
   });
   it('rejects stale forms before any mutation', async () => {
     const f = fixture();

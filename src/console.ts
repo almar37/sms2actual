@@ -16,7 +16,6 @@ import {
   consoleSettingsSchema,
   aiSettingsSchema,
   templateSchema,
-  templateDateFormatSchema,
   compileMessageTemplate,
   actionSchema,
   templateActionSchema,
@@ -27,6 +26,7 @@ import type { ConsoleAuth } from './console-auth.js';
 import { validateAccountRules } from './config.js';
 import { merchantKey } from './merchant-resolver.js';
 import { merchantReviewReason } from './merchant-identity.js';
+import { matchingMerchantId } from './merchant-catalog.js';
 import { extractReviewDraft, extractReviewSelections } from './parser.js';
 import { resolveSmsSource } from './sms-source.js';
 import { resolveAccount, resolveTransferTarget } from './routing.js';
@@ -48,6 +48,7 @@ import {
   planMessageDeletion,
 } from './message-delete.js';
 import { patternFromSelections, selectionFields } from './template-selection.js';
+import { merchantClassificationCatalog } from './enricher.js';
 
 export interface ConsoleOptions {
   auth: ConsoleAuth;
@@ -425,6 +426,7 @@ export function registerConsole(
     const manual = readJson(override?.value ?? null) as {
       accountId?: string;
       categoryId?: string;
+      merchantId?: string;
     } | null;
     const manualAccount = options.config.accounts.find(
       (account) => account.id === manual?.accountId,
@@ -467,10 +469,25 @@ export function registerConsole(
           syncError = error instanceof Error ? error.message : String(error);
         }
     }
+    const knownMerchant = manual?.merchantId
+      ? store.merchants.get(manual.merchantId)
+      : hints?.payee
+        ? store.merchants.find(hints.payee)
+        : undefined;
     return {
       ...view,
       deletionPending: Boolean(store.pendingDeletion(event.id)),
       reviewDraft,
+      merchant: knownMerchant?.name_confirmed && !knownMerchant.conflict ? knownMerchant : null,
+      merchantOptions: store.merchants.list().map((merchant) => ({
+        id: merchant.id,
+        payee: merchant.payee,
+        identifiers: merchant.identifiers,
+        category_id:
+          merchant.name_confirmed && !merchant.conflict && merchant.category_priority >= 2
+            ? merchant.category_id
+            : null,
+      })),
       reviewSelections:
         reviewDraft && input
           ? extractReviewSelections(
@@ -496,7 +513,13 @@ export function registerConsole(
       targetAccountId,
       categoryId: imported
         ? (categoryId ?? null)
-        : (manual?.categoryId ?? suggestion?.categoryId ?? null),
+        : (manual?.categoryId ??
+          suggestion?.categoryId ??
+          (knownMerchant?.name_confirmed &&
+          !knownMerchant.conflict &&
+          knownMerchant.category_priority >= 2
+            ? knownMerchant.category_id
+            : null)),
       categorySuggestion: suggestion
         ? {
             ...suggestion,
@@ -594,6 +617,7 @@ export function registerConsole(
       amountCents: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
       feeCents: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).default(0),
       payee: z.string().trim().max(100),
+      merchantId: z.string().min(1).optional(),
       categoryId: z.string().optional(),
       targetAccountId: z.string().optional(),
       occurredAt: z.string().datetime({ offset: true }),
@@ -616,6 +640,29 @@ export function registerConsole(
         .code(400)
         .send({ error: 'Check the amount, account, payee, and transaction date' });
     const body = parsed.data;
+    const input = readJson(event.payload) as SmsInput | null;
+    if (input?.receivedAt) body.occurredAt = input.receivedAt;
+    const transfer = ['transfer_in', 'transfer_out', 'card_payment'].includes(body.kind);
+    const linked = transfer && Boolean(body.targetAccountId);
+    const merchant = body.merchantId
+      ? store.merchants.get(body.merchantId)
+      : store.merchants
+          .list()
+          .find(
+            (entry) =>
+              merchantKey(entry.payee) === merchantKey(body.payee) ||
+              entry.identifiers.some(
+                (identifier) => merchantKey(identifier) === merchantKey(body.payee),
+              ),
+          );
+    if (body.merchantId && !merchant)
+      return reply
+        .code(409)
+        .send({ error: 'This merchant changed. Refresh the list before saving.' });
+    if (merchant) {
+      if (body.merchantId || merchant.name_confirmed) body.payee = merchant.payee;
+      body.merchantId = merchant.id;
+    }
     const account = options.config.accounts.find((a) => a.id === body.accountId);
     if (!account || !(await validateCategory(body.categoryId)))
       return reply
@@ -631,7 +678,6 @@ export function registerConsole(
       return reply
         .code(409)
         .send({ error: 'This message is being processed. Refresh before reviewing it.' });
-    const transfer = ['transfer_in', 'transfer_out', 'card_payment'].includes(body.kind);
     if (transfer && body.targetAccountId && body.categoryId)
       return reply
         .code(400)
@@ -701,6 +747,10 @@ export function registerConsole(
         .code(409)
         .send({ error: 'A message or Actual operation is in progress. Try again shortly.' });
     store.db.transaction(() => {
+      const savedMerchant =
+        !linked && body.payee && !merchantReviewReason(body.payee)
+          ? store.merchants.review(merchant?.id, body.payee, body.categoryId || undefined)
+          : undefined;
       store.db
         .prepare(
           'INSERT INTO console_overrides(event_id,value) VALUES(?,?) ON CONFLICT(event_id) DO UPDATE SET value=excluded.value',
@@ -710,10 +760,9 @@ export function registerConsole(
           JSON.stringify({
             transaction,
             accountId: body.accountId,
-            categoryId: body.categoryId,
-            merchant: event.parsed
-              ? (JSON.parse(event.parsed) as ParsedTransaction).payee
-              : body.payee,
+            categoryId: body.categoryId || undefined,
+            merchant: body.payee,
+            merchantId: savedMerchant?.id,
           }),
         );
       store.update(event.id, 'queued', {
@@ -744,7 +793,6 @@ export function registerConsole(
         kind: templateActionSchema,
         flaggedStrings: flaggedStringsSchema.optional(),
         categoryId: z.string().optional(),
-        dateFormat: templateDateFormatSchema.optional(),
         selections: z.record(
           z.enum(selectionFields),
           z
@@ -766,7 +814,18 @@ export function registerConsole(
         throw new Error('Choose a supported bank sender before teaching a format');
       if (!(await validateCategory(body.data.categoryId)))
         throw new Error('Choose an existing category');
-      const selections = body.data.selections;
+      const date =
+        body.data.kind === 'ignored'
+          ? undefined
+          : extractReviewSelections(
+              input.message,
+              input.receivedAt,
+              options.config.banks,
+              input.sender ?? '',
+              options.config.parsing,
+              body.data.kind,
+            ).date;
+      const selections = { ...(date ? { date } : {}), ...body.data.selections };
       if (['purchase', 'refund'].includes(body.data.kind) && !selections.merchant)
         throw new Error('Select the merchant text from the SMS');
       if (
@@ -784,8 +843,8 @@ export function registerConsole(
         pattern:
           body.data.kind === 'ignored' ? '' : patternFromSelections(input.message, selections),
         flaggedStrings: body.data.flaggedStrings,
-        dateFormat: body.data.dateFormat,
         sample: input.message,
+        receivedAt: input.receivedAt,
         sender: input.sender,
         categoryId: body.data.categoryId,
       });
@@ -889,7 +948,7 @@ export function registerConsole(
     if (!body.success)
       return reply
         .code(400)
-        .send({ error: 'Enter a preferred name and at least one SMS identifier' });
+        .send({ error: 'Enter a preferred name and at least one identifying phrase' });
     const b = body.data;
     if (!(await validateCategory(b.categoryId ?? undefined)))
       return reply.code(400).send({ error: 'Choose an existing category' });
@@ -897,12 +956,18 @@ export function registerConsole(
       store.merchants.validateEdit(b.id, b.payee, b.identifiers);
       const result = await processor.withActualAccess(async () => {
         const related = store.merchants.validateEdit(b.id, b.payee, b.identifiers);
-        const keys = new Set(
-          [
-            ...b.identifiers,
-            ...related.filter((m) => m.id !== b.id).flatMap((m) => m.identifiers),
-          ].map(merchantKey),
-        );
+        const targetId = b.id ?? related[0]?.id ?? 'new-merchant';
+        const candidates = [
+          ...store.merchants.list().filter((m) => !related.some((r) => r.id === m.id)),
+          {
+            id: targetId,
+            identifiers: [
+              ...b.identifiers,
+              ...related.filter((m) => m.id !== b.id).flatMap((m) => m.identifiers),
+            ],
+            name_priority: 4,
+          },
+        ];
         const ids = new Set<string>();
         if (options.actual.updatePayees) {
           await options.actual.sync();
@@ -921,7 +986,7 @@ export function registerConsole(
                 : undefined;
               if (
                 description &&
-                keys.has(merchantKey(repair?.merchant ?? description)) &&
+                matchingMerchantId(repair?.merchant ?? description, candidates) === targetId &&
                 !tx.transferId &&
                 !tx.transferAccountId &&
                 !tx.isSplit &&
@@ -1079,6 +1144,10 @@ export function registerConsole(
       merchant: body.data.merchant,
       occurredAt: new Date().toISOString(),
       categories: options.config.eligibleCategories,
+      merchants: merchantClassificationCatalog(
+        store.merchants.list(),
+        options.config.eligibleCategories,
+      ),
     });
     return result;
   });

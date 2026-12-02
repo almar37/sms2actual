@@ -176,18 +176,21 @@ describe('event store', () => {
     });
     expect(s.replayParserRevision(3)).toBe(0);
   });
-  it('retains raw input and append-only history indefinitely', () => {
+  it('retains old raw input and append-only history', () => {
     const s = new EventStore(':memory:');
     stores.push(s);
     const id = s.enqueue({
       eventId: 'forever',
       message: 'private message',
-      receivedAt: '2026-08-22T10:10:30+03:00',
+      receivedAt: '2000-08-22T10:10:30+03:00',
       location: { latitude: 24.7, longitude: 46.6 },
     }).id;
     s.update(id, 'ignored', { parserReason: 'otp_or_login' });
     s.recordEnrichment(id, 'not_applicable', { reason: 'ignored' });
-    s.purge(0);
+    s.db
+      .prepare('UPDATE events SET created_at=?,updated_at=? WHERE id=?')
+      .run('2000-08-22T07:10:30.000Z', '2000-08-22T07:10:30.000Z', id);
+    s.recover();
 
     expect(JSON.parse(s.get(id)!.payload!).message).toBe('private message');
     expect(s.eventHistory(id).map((entry) => entry.to_status)).toEqual(['queued', 'ignored']);
@@ -206,8 +209,13 @@ it('migrates retained unsupported formats with audit history and preserves merch
       receivedAt: new Date().toISOString(),
     }).id;
     first.update(id, 'needs_review', { parserReason: 'unrecognized_template', parserRevision: 1 });
-    first.observeMerchant('checking', 'COFFEE-HOUSE');
-    first.saveMerchantName('checking', 'COFFEE-HOUSE', 'Coffee');
+    first.observeMerchant('COFFEE-HOUSE');
+    first.merchants.save(
+      first.merchants.find('COFFEE-HOUSE')!.id,
+      'Coffee',
+      ['COFFEE-HOUSE'],
+      null,
+    );
     first.close();
     const restored = new EventStore(path);
     try {
@@ -220,13 +228,13 @@ it('migrates retained unsupported formats with audit history and preserves merch
         to_status: 'unsupported_format',
       });
       expect(restored.replayParserRevision(2)).toBe(1);
-      restored.observeMerchant('checking', 'COFFEE-HOUSE');
+      restored.observeMerchant('COFFEE-HOUSE');
       restored.rebuildMerchantMappings();
       restored.resetSmsData();
-      expect(restored.merchantProfile('checking', 'COFFEE-HOUSE')).toMatchObject({
-        merchant: 'COFFEE-HOUSE',
+      expect(restored.merchants.find('COFFEE-HOUSE')).toMatchObject({
+        identifiers: ['COFFEE-HOUSE'],
         payee: 'Coffee',
-        renamed: 1,
+        name_confirmed: 1,
       });
     } finally {
       restored.close();
