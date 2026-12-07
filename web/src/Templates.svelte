@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { api, actions } from './api.js';
   import Icon from './Icon.svelte';
   let { catalog, notify }: { catalog: any; notify: (message: string) => void } = $props();
@@ -31,6 +31,7 @@
             ['transfer_in', 'transfer_out', 'card_payment'].includes(form.kind),
         ),
   );
+  let builderElement = $state<HTMLElement>();
   let patternElement = $state<HTMLTextAreaElement>();
   async function load() {
     try {
@@ -39,7 +40,7 @@
       error = (e as Error).message;
     }
   }
-  function open(template?: any) {
+  async function open(template?: any) {
     form = template
       ? JSON.parse(JSON.stringify(template))
       : {
@@ -60,6 +61,9 @@
     parsedSample = null;
     error = '';
     editor = true;
+    await tick();
+    builderElement?.focus({ preventScroll: true });
+    builderElement?.scrollIntoView({ block: 'start' });
   }
   function insertField() {
     const start = patternElement!.selectionStart,
@@ -141,7 +145,7 @@
         message: sample,
         sender,
         receivedAt: receivedAt || previewTime,
-        template: payload(),
+        template: { ...payload(), enabled: true },
       });
     } catch (e) {
       error = (e as Error).message;
@@ -207,10 +211,15 @@
   >
 </div>
 {#if error && !editor}<div class="error" role="alert">{error}</div>{/if}
-{#if editor}<section class="panel template-builder">
+{#if editor}<section
+    class="panel template-builder"
+    bind:this={builderElement}
+    tabindex="-1"
+    aria-labelledby="template-builder-heading"
+  >
     <div class="panel-heading">
       <div>
-        <h2>{form.name || 'A new message template'}</h2>
+        <h2 id="template-builder-heading">{form.name || 'A new message template'}</h2>
         <p>Choose a message class, add its phrases, and test the extraction fields.</p>
       </div>
       <button
@@ -450,3 +459,9 @@
         >
       </details>{/each}
   </div>{/if}
+
+<style>
+  .template-builder {
+    scroll-margin-block-start: 1rem;
+  }
+</style>

@@ -681,18 +681,57 @@ try {
   expect(store.merchants.get(savedMerchant.id)).toBeUndefined();
   expect(store.list({ limit: 100 }).length).toBe(messagesBeforeMerchantDeletion);
   expect(deletionRows).toEqual(actualBeforeMerchantDeletion);
+  const learnedTemplate = settings.templates().find((t) => t.name === 'Learned receipts')!;
+  const extraTemplates = Array.from({ length: 18 }, (_, i) => ({
+    id: `offscreen-template-${i}`,
+    name: `Saved template ${i + 1}`,
+    bank: 'sab',
+    kind: 'ignored' as const,
+    flaggedStrings: [`Synthetic ignore phrase ${i + 1}`],
+    pattern: '',
+    enabled: true,
+  }));
+  settings.set('templates', [...extraTemplates, { ...learnedTemplate, enabled: false }]);
   await page.getByRole('link', { name: 'Message templates', exact: true }).click();
-  await page
+  const learnedCard = page
     .locator('.template-card')
-    .filter({ has: page.getByRole('heading', { name: 'Learned receipts', exact: true }) })
-    .getByRole('button', { name: 'Edit template', exact: true })
-    .click();
+    .filter({ has: page.getByRole('heading', { name: 'Learned receipts', exact: true }) });
+  const editLearned = learnedCard.getByRole('button', { name: 'Edit template', exact: true });
+  await editLearned.scrollIntoViewIfNeeded();
+  await expect(page.getByRole('heading', { level: 1 })).not.toBeInViewport();
+  await editLearned.click();
+  const templateBuilder = page.locator('.template-builder');
+  await expect(templateBuilder.getByRole('heading')).toBeInViewport();
+  await expect(templateBuilder).toBeFocused();
+  await expect(page.getByLabel('Template name')).toHaveValue('Learned receipts');
+  await expect(page.getByLabel('Message pattern')).toHaveValue(learnedTemplate.pattern);
+  await expect(page.getByLabel('Paste a reference message')).toHaveValue(learnableMessage);
   await expect(page.locator('.template-builder')).toContainText('SMS arrival');
+  await page.getByLabel('Template name').fill('Learned receipts updated');
   await page.getByRole('button', { name: 'Test this example' }).click();
   await expect(page.locator('.template-builder')).toContainText('2026-11-06T10:00:00.000+03:00');
+  await page.getByRole('button', { name: 'Save template', exact: true }).click();
+  await expect(templateBuilder).toHaveCount(0);
+  expect(settings.templates()).toHaveLength(extraTemplates.length + 1);
+  expect(settings.templates().find((t) => t.id === learnedTemplate.id)).toMatchObject({
+    name: 'Learned receipts updated',
+    pattern: learnedTemplate.pattern,
+    enabled: false,
+  });
+  await page
+    .locator('.template-card')
+    .filter({ has: page.getByRole('heading', { name: 'Learned receipts updated', exact: true }) })
+    .getByRole('button', { name: 'Edit template', exact: true })
+    .click();
+  await expect(templateBuilder.getByRole('heading')).toBeInViewport();
+  await expect(page.getByLabel('Template name')).toHaveValue('Learned receipts updated');
   await page.getByLabel('Paste a reference message').fill(learnableMessage + ' replacement');
   await expect(page.locator('.template-builder')).toContainText('Preview time');
   await page.getByRole('button', { name: 'Close template builder' }).click();
+  settings.set(
+    'templates',
+    settings.templates().filter((t) => !extraTemplates.some((extra) => extra.id === t.id)),
+  );
   await page.getByRole('button', { name: 'Create template', exact: true }).click();
   await expect(page.locator('.template-builder')).toContainText('Preview time');
   await page.getByLabel('SMS sender').fill('SAB');
