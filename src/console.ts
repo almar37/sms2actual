@@ -26,7 +26,7 @@ import type { ConsoleAuth } from './console-auth.js';
 import { validateAccountRules } from './config.js';
 import { merchantKey } from './merchant-resolver.js';
 import { merchantReviewReason } from './merchant-identity.js';
-import { matchingMerchantId } from './merchant-catalog.js';
+import { matchingMerchantId, type MerchantView } from './merchant-catalog.js';
 import { extractReviewDraft, extractReviewSelections } from './parser.js';
 import { resolveSmsSource } from './sms-source.js';
 import { resolveAccount, resolveTransferTarget } from './routing.js';
@@ -332,10 +332,94 @@ export function registerConsole(
         `SELECT * FROM events ${clause} ORDER BY ${sort} ${q.direction},id ${q.direction} LIMIT 50 OFFSET ?`,
       )
       .all(...params, (q.page - 1) * 50) as StoredEvent[];
-    const events = rows.map((e) => ({
-      ...eventView(e, hasImportedTransfer(store, options.config, e)),
-      deletionPending: Boolean(store.pendingDeletion(e.id)),
-    }));
+    const templates = options.settings.templates();
+    const merchantsById = new Map<string, MerchantView | undefined>();
+    const merchantsByDescription = new Map<string, MerchantView | undefined>();
+    const manualSelection = store.db.prepare(
+      'SELECT value FROM console_overrides WHERE event_id=?',
+    );
+    const events = rows.map((e) => {
+      const view = eventView(e, hasImportedTransfer(store, options.config, e));
+      const manualRow = manualSelection.get(e.id) as { value: string } | undefined;
+      const manual = readJson(manualRow?.value ?? null) as {
+        merchantId?: string;
+        transaction?: ParsedTransaction;
+      } | null;
+      let hints: Partial<ParsedTransaction> | null =
+        e.status === 'ignored' ? null : (manual?.transaction ?? view.parsed);
+      if (
+        view.input &&
+        e.status !== 'ignored' &&
+        (!hints?.kind || hints.payee === undefined || hints.amountCents === undefined)
+      ) {
+        const input = view.input as SmsInput;
+        try {
+          const result = parseConfiguredSms(
+            input.message,
+            input.receivedAt,
+            options.config.banks,
+            input.sender ?? '',
+            options.config.parsing,
+            templates,
+          );
+          if (result.type === 'transaction') hints = { ...result.transaction, ...hints };
+          else if (result.type === 'needs_review' && result.reason !== 'unsupported_sender')
+            hints = {
+              ...extractReviewDraft(
+                input.message,
+                input.receivedAt,
+                options.config.banks,
+                input.sender ?? '',
+                options.config.parsing,
+                result.messageClass,
+              ),
+              ...hints,
+            };
+        } catch {
+          // A failed preview leaves the queued or review message available to inspect.
+        }
+      }
+      const merchantId = hints ? manual?.merchantId : undefined;
+      let merchant: MerchantView | undefined;
+      if (merchantId) {
+        if (!merchantsById.has(merchantId))
+          merchantsById.set(merchantId, store.merchants.get(merchantId));
+        merchant = merchantsById.get(merchantId);
+      }
+      const description = hints?.payee?.trim();
+      if (!merchant && description) {
+        const key = merchantKey(description);
+        if (!merchantsByDescription.has(key))
+          merchantsByDescription.set(key, store.merchants.find(description));
+        merchant = merchantsByDescription.get(key);
+      }
+      const payee = hints
+        ? merchant?.name_confirmed && !merchant.conflict
+          ? merchant.payee
+          : hints.payee
+        : undefined;
+      const amount = hints?.amountCents !== undefined ? hints.amountCents : hints?.principalCents;
+      const input = view.input as SmsInput | null;
+      const source =
+        !hints?.bank && input
+          ? resolveSmsSource(input.sender ?? '', input.message, options.config.banks)
+          : undefined;
+      return {
+        ...view,
+        summary: {
+          bank: hints?.bank ?? (source?.type === 'supported' ? source.bank : undefined),
+          kind: hints?.kind,
+          payee: payee && !merchantReviewReason(payee) ? payee : undefined,
+          amountCents:
+            typeof amount === 'number' && Number.isSafeInteger(amount)
+              ? hints?.kind
+                ? amount
+                : Math.abs(amount)
+              : undefined,
+        },
+        deletionPending: Boolean(store.pendingDeletion(e.id)),
+      };
+    });
     // Linked transfers intentionally have no expense category. Check Actual's
     // existing link instead of interpreting a null import category as an error.
     const transfers = rows.filter(

@@ -235,6 +235,19 @@
     'ignored',
   ];
   const label = (s: string) => s.replaceAll('_', ' ');
+  function bankName(event: any) {
+    const bankId = event.parsed?.bank ?? event.summary?.bank;
+    const sender = event.input?.sender as string | undefined;
+    const name = sender?.replace(/\s+/gu, ' ').trim().toLowerCase();
+    const knownBank = bankId
+      ? catalog.banks.find((bank: any) => bank.id === bankId)
+      : catalog.banks.find((bank: any) =>
+          bank.senders.some(
+            (alias: string) => alias.replace(/\s+/gu, ' ').trim().toLowerCase() === name,
+          ),
+        );
+    return knownBank?.name ?? sender ?? 'Unknown sender';
+  }
   async function load() {
     busy = true;
     try {
@@ -367,7 +380,7 @@
   });
 </script>
 
-<div class="page-heading">
+<div class="page-heading inbox-heading">
   <div>
     <span class="eyebrow">EVERY MESSAGE HAS A STORY</span>
     <h1>SMS inbox<span class="green">.</span></h1>
@@ -388,7 +401,7 @@
   >
 </div>
 {#if error}<div class="error" role="alert">{error}</div>{/if}
-<section class="panel">
+<section class="panel inbox-panel">
   <div class="table-toolbar">
     <div class="search-field">
       <Icon name="search" size={18} /><input
@@ -408,29 +421,59 @@
     <table class="sms-table">
       <thead
         ><tr
-          ><th
-            ><button onclick={() => order('received_at')}
-              >Received {sort === 'received_at' ? (direction === 'desc' ? '↓' : '↑') : ''}</button
+          ><th class="sms-received"
+            ><button class="phone-bank" onclick={() => order('sender')}
+              >Bank {sort === 'sender' ? (direction === 'desc' ? '↓' : '↑') : ''}</button
+            ><button
+              aria-label={'Received ' +
+                (sort === 'received_at' ? (direction === 'desc' ? '↓' : '↑') : '')}
+              onclick={() => order('received_at')}
+              ><span class="desktop-message">Received</span><span class="phone-date">Date</span>
+              {sort === 'received_at' ? (direction === 'desc' ? '↓' : '↑') : ''}</button
             ></th
-          ><th
+          ><th class="sms-sender"
             ><button onclick={() => order('sender')}
               >Sender {sort === 'sender' ? (direction === 'desc' ? '↓' : '↑') : ''}</button
             ></th
-          ><th>Message</th><th
+          ><th class="sms-message"
+            ><span class="desktop-message">Message</span><span class="phone-message"
+              >Transaction</span
+            ></th
+          ><th class="sms-state"
             ><button onclick={() => order('status')}
               >Status {sort === 'status' ? (direction === 'desc' ? '↓' : '↑') : ''}</button
             ></th
-          ><th class="number">Amount</th><th><span class="sr-only">Review</span></th></tr
+          ><th class="number sms-amount">Amount</th><th class="sms-actions"
+            ><span class="sr-only">Review</span></th
+          ></tr
         ></thead
       ><tbody
-        >{#each data?.events ?? [] as event (event.id)}<tr
-            ><td class="nowrap muted">{when(event.input?.receivedAt ?? event.created_at)}</td><td
+        >{#each data?.events ?? [] as event (event.id)}
+          {@const transaction = event.summary ?? event.parsed}
+          {@const receivedAt = event.input?.receivedAt ?? event.created_at}
+          <tr data-event-id={event.id}>
+            <td class="nowrap muted sms-received">
+              <strong class="phone-bank">{bankName(event)}</strong>
+              <time datetime={receivedAt}>{when(receivedAt)}</time>
+            </td><td class="sms-sender"
               ><strong>{event.input?.sender ?? 'Unknown sender'}</strong></td
-            ><td
-              ><button class="message-preview" onclick={() => void open(event.id)}
-                >{event.input?.message ?? 'Message unavailable'}</button
-              >{#if event.error}<small class="error-text">{event.error}</small>{/if}</td
-            ><td
+            ><td class="sms-message"
+              ><button class="message-preview" onclick={() => void open(event.id)}>
+                <span class="desktop-message">{event.input?.message ?? 'Message unavailable'}</span>
+                <span class="phone-message">
+                  <span class="transaction-kind"
+                    >{actions.find(([kind]) => kind === transaction?.kind)?.[1] ??
+                      (event.status === 'ignored' ? 'Notification' : 'Message')}</span
+                  >
+                  {#if transaction?.payee}<strong dir="auto">{transaction.payee}</strong>{/if}
+                </span>
+              </button>
+              {#if event.error}<small class="error-text">{event.error}</small>{/if}</td
+            ><td class="sms-state"
+              ><strong
+                class="phone-amount"
+                class:positive={Boolean(transaction?.kind) && (transaction?.amountCents ?? 0) > 0}
+                >{money(transaction?.amountCents).replace(/[\u00a0\u202f]/gu, ' ')}</strong
               ><span
                 class={'status status-' +
                   (event.categoryNeedsAttention ? 'imported_review' : event.status)}
@@ -440,19 +483,21 @@
                     ? 'Imported · category needs review'
                     : label(event.status)}</span
               ></td
-            ><td class="number" class:positive={(event.parsed?.amountCents ?? 0) > 0}
+            ><td class="number sms-amount" class:positive={(event.parsed?.amountCents ?? 0) > 0}
               >{money(event.parsed?.amountCents)}</td
-            ><td
-              ><button
-                class="icon-button"
-                aria-label={'Review message from ' + (event.input?.sender ?? 'unknown sender')}
-                onclick={() => void open(event.id)}><Icon name="chevron" size={17} /></button
-              ><button
-                class="icon-button danger"
-                aria-label={'Delete message from ' + (event.input?.sender ?? 'unknown sender')}
-                disabled={event.status === 'processing' || deletionBusy}
-                onclick={() => void prepareDelete(event)}><Icon name="trash" size={17} /></button
-              ></td
+            ><td class="sms-actions"
+              ><div class="sms-row-actions">
+                <button
+                  class="icon-button"
+                  aria-label={'Review message from ' + (event.input?.sender ?? 'unknown sender')}
+                  onclick={() => void open(event.id)}><Icon name="chevron" size={17} /></button
+                ><button
+                  class="icon-button danger"
+                  aria-label={'Delete message from ' + (event.input?.sender ?? 'unknown sender')}
+                  disabled={event.status === 'processing' || deletionBusy}
+                  onclick={() => void prepareDelete(event)}><Icon name="trash" size={17} /></button
+                >
+              </div></td
             ></tr
           >{/each}</tbody
       >
@@ -877,6 +922,172 @@
   </dialog>{/if}
 
 <style>
+  .phone-bank,
+  .phone-message,
+  .phone-date,
+  .phone-amount {
+    display: none;
+  }
+  .sms-row-actions {
+    display: flex;
+  }
+  @media (max-width: 720px) {
+    .page-heading .eyebrow,
+    .page-heading p {
+      display: none;
+    }
+    .inbox-heading > div {
+      flex: 1 1 0;
+    }
+    .page-heading {
+      margin-bottom: 12px;
+      gap: 12px;
+    }
+    .inbox-panel,
+    .inbox-panel .table-scroll {
+      min-width: 0;
+      max-width: 100%;
+    }
+    .inbox-panel .table-toolbar {
+      gap: 10px;
+      padding: 10px 12px;
+    }
+    .inbox-panel .search-field {
+      min-width: 0;
+      flex: 1;
+    }
+    .inbox-panel .search-field input {
+      min-width: 0;
+    }
+    .inbox-summary {
+      margin-bottom: 10px;
+      font-size: 10px;
+    }
+    .inbox-summary > span:last-child {
+      margin-top: 4px;
+    }
+    .inbox-summary > span:first-child {
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+    .sms-table {
+      min-width: 0;
+      table-layout: fixed;
+    }
+    .sms-table th,
+    .sms-table td {
+      padding: 9px 7px;
+      vertical-align: top;
+    }
+    .sms-table th,
+    .sms-table th button {
+      font-size: 10px;
+    }
+    .sms-table .sms-sender,
+    .sms-table .sms-amount,
+    .desktop-message {
+      display: none;
+    }
+    .sms-table .sms-received {
+      width: 22%;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+    .sms-table th.sms-received button {
+      display: block;
+      line-height: 1.5;
+      text-align: start;
+      white-space: nowrap;
+    }
+    .phone-date {
+      display: inline;
+    }
+    .phone-bank,
+    .sms-received time {
+      display: block;
+    }
+    .sms-received .phone-bank {
+      color: var(--ink);
+      font-size: 12px;
+      line-height: 1.4;
+    }
+    .sms-received time {
+      margin-top: 3px;
+      font-size: 10px;
+      line-height: 1.4;
+    }
+    .sms-table .sms-state {
+      width: 29%;
+      text-align: end;
+    }
+    .phone-amount {
+      display: block;
+      font-variant-numeric: tabular-nums;
+      font-size: 12px;
+      line-height: 1.4;
+      overflow-wrap: anywhere;
+    }
+    .sms-state .status {
+      max-width: 100%;
+      margin-top: 4px;
+      padding: 3px 5px;
+      white-space: normal;
+      text-align: center;
+      overflow-wrap: anywhere;
+      justify-content: center;
+      font-size: 10px;
+      line-height: 1.35;
+    }
+    .sms-table .sms-actions {
+      width: 36px;
+      padding-inline: 2px;
+    }
+    .sms-row-actions {
+      flex-direction: column;
+      align-items: center;
+      gap: 1px;
+    }
+    .sms-row-actions .icon-button {
+      width: 32px;
+      height: 32px;
+      padding: 5px;
+    }
+    .message-preview {
+      display: block;
+      min-width: 0;
+      max-width: 100%;
+      width: 100%;
+      text-align: start;
+      overflow: visible;
+      line-height: 1.4;
+    }
+    .phone-message,
+    .phone-message strong {
+      display: block;
+      overflow-wrap: anywhere;
+    }
+    .transaction-kind {
+      display: block;
+      margin-bottom: 3px;
+      color: var(--muted);
+      font-size: 10px;
+    }
+    .phone-message strong {
+      font-size: 12px;
+      line-height: 1.45;
+    }
+    .sms-message .error-text {
+      display: none;
+    }
+    .inbox-panel .pagination {
+      padding: 10px 12px;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .inbox-panel .pagination button {
+      padding-inline: 9px;
+    }
+  }
   .merchant-input-row {
     display: flex;
     align-items: center;

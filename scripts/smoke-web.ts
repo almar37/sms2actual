@@ -392,7 +392,10 @@ try {
     await reference.locator('summary').click();
   };
   const checkSadadSelection = async (target: Page) => {
-    await target.getByRole('button', { name: /سداد فاتورة/ }).click();
+    await target
+      .locator(`tr[data-event-id="${sadadEvent.id}"]`)
+      .getByRole('button', { name: 'Review message from AlRajhiBank', exact: true })
+      .click();
     const teaching = target.locator('.learn-format');
     await checkAnnotations(teaching);
     const message = teaching.getByRole('textbox', { name: 'Received SMS — select a value' });
@@ -1007,6 +1010,35 @@ try {
     fullPage: true,
     animations: 'disabled',
   });
+  const phoneMerchantName = 'شركةالخدماتوالفواتيرالسعوديةذاتالاسمالطويلللتحققمناحتواءالشاشةالصغيرة';
+  const phoneMerchantIdentifier = 'PHONE_UTILITY_ALIAS_' + '1234567890'.repeat(8);
+  const phoneMerchant = store.merchants.save(
+    undefined,
+    phoneMerchantName,
+    [phoneMerchantIdentifier],
+    'groceries',
+  );
+  const phoneMessage =
+    `Phone summary regression ${phoneMerchantIdentifier}\n` +
+    'Invoice 000123456789\nBalance SAR 98765.43\nFull SMS remains available in review';
+  const phoneEvent = store.enqueue({
+    eventId: 'phone-summary-regression',
+    sender: 'SAB',
+    message: phoneMessage,
+    receivedAt: '2026-12-07T05:32:25.896Z',
+  });
+  store.update(phoneEvent.id, 'needs_review', {
+    parsed: {
+      bank: 'sab',
+      kind: 'purchase',
+      accountAlias: '1234',
+      amountCents: -123456,
+      feeCents: 0,
+      payee: phoneMerchantIdentifier,
+      occurredAt: '2026-12-07T05:32:25.896Z',
+      note: 'Phone layout fixture',
+    },
+  });
   // A real mobile context catches overflow that makes Chrome zoom the whole page out.
   // Resizing a desktop page and comparing scrollWidth to innerWidth misses that zoom.
   const mobileContext = await browser.newContext({
@@ -1018,6 +1050,25 @@ try {
   try {
     const phone = await mobileContext.newPage();
     phone.on('pageerror', (error) => errors.push(error.message));
+    const assertListWidth = async (panel: Locator, name: string) => {
+      const width = phone.viewportSize()!.width;
+      for (const element of await panel.locator('.table-scroll, table, tbody tr').all()) {
+        const metrics = await element.evaluate((node) => {
+          const bounds = node.getBoundingClientRect();
+          return {
+            clientWidth: node.clientWidth,
+            scrollWidth: node.scrollWidth,
+            left: bounds.left,
+            right: bounds.right,
+          };
+        });
+        expect(metrics.scrollWidth, `${name}: ${JSON.stringify(metrics)}`).toBeLessThanOrEqual(
+          metrics.clientWidth + 1,
+        );
+        expect(metrics.left, `${name}: ${JSON.stringify(metrics)}`).toBeGreaterThanOrEqual(-1);
+        expect(metrics.right, `${name}: ${JSON.stringify(metrics)}`).toBeLessThanOrEqual(width + 1);
+      }
+    };
     const assertPhoneWidth = async (name: string) => {
       const width = phone.viewportSize()!.width;
       const metrics = await phone.evaluate(() => ({
@@ -1063,26 +1114,89 @@ try {
         await phone.waitForLoadState('networkidle');
         await assertPhoneWidth(route!);
         if (route === 'merchants') {
+          const merchantPanel = phone.locator('.merchants-panel');
+          await assertListWidth(merchantPanel, 'merchants-list');
+          const merchantRow = phone.locator('.merchant-row').filter({ hasText: phoneMerchantName });
+          await expect(merchantRow).toContainText(phoneMerchantIdentifier);
+          await expect(merchantRow.locator('.merchant-category')).toContainText('Groceries');
+          await merchantRow.getByRole('button', { name: 'Edit', exact: true }).click();
+          await expect(phone.getByLabel('Preferred name / payee')).toHaveValue(phoneMerchantName);
+          await assertPhoneWidth('existing-merchant-editor');
+          await phone.keyboard.press('Escape');
+          await merchantRow
+            .getByRole('button', { name: 'Delete ' + phoneMerchantName, exact: true })
+            .click();
+          await assertPhoneWidth('merchant-delete');
+          await phone
+            .getByRole('dialog', { name: 'Delete merchant', exact: true })
+            .getByRole('button', { name: 'Cancel', exact: true })
+            .click();
+          expect(store.merchants.get(phoneMerchant.id)).toBeDefined();
           await phone.getByRole('button', { name: 'Add merchant', exact: true }).click();
           await assertPhoneWidth('merchant-editor');
           await phone.keyboard.press('Escape');
         }
       }
-      // The wide inbox table must scroll inside its panel, independently of the page.
-      const tableScroll = phone.locator('.table-scroll');
-      expect(await tableScroll.evaluate((node) => node.scrollWidth > node.clientWidth)).toBe(true);
-      await tableScroll.evaluate((node) => {
-        node.scrollLeft = node.scrollWidth;
-      });
-      expect(await tableScroll.evaluate((node) => node.scrollLeft)).toBeGreaterThan(0);
-      await assertPhoneWidth('sms-scrolled');
-      await tableScroll.evaluate((node) => {
-        node.scrollLeft = 0;
-      });
+      const inboxPanel = phone.locator('.inbox-panel');
+      const compactRow = phone.locator(`tr[data-event-id="${phoneEvent.id}"]`);
+      await expect(compactRow.locator('.phone-message .transaction-kind')).toHaveText('Purchase');
+      await expect(compactRow.locator('.phone-message strong')).toHaveText(phoneMerchantName);
+      await expect(compactRow.locator('.phone-amount')).toContainText('1,234.56');
+      await expect(compactRow.locator('.status')).toHaveText('needs review');
+      await expect(compactRow.locator('.desktop-message')).not.toBeVisible();
+      await expect(compactRow.locator('.phone-message')).not.toContainText('Invoice');
+      await expect(compactRow.locator('.phone-message')).not.toContainText('98765.43');
+      await assertListWidth(inboxPanel, 'sms-list');
+      const bankBounds = await compactRow.locator('.phone-bank').boundingBox();
+      const dateBounds = await compactRow.locator('time').boundingBox();
+      expect(bankBounds!.y + bankBounds!.height).toBeLessThanOrEqual(dateBounds!.y + 1);
+      const amountBounds = await compactRow.locator('.phone-amount').boundingBox();
+      const statusBounds = await compactRow.locator('.status').boundingBox();
+      expect(amountBounds!.y + amountBounds!.height).toBeLessThanOrEqual(statusBounds!.y + 1);
+      await phone.getByRole('combobox', { name: 'Filter by status' }).selectOption('needs_review');
+      await expect
+        .poll(async () => [
+          ...new Set(await phone.locator('.sms-table tbody tr .status').allTextContents()),
+        ])
+        .toEqual(['needs review']);
+      await expect(compactRow).toBeVisible();
+      await phone.getByRole('combobox', { name: 'Filter by status' }).selectOption('all');
+      const bankSort = phone.getByRole('button', { name: /^Bank(?:\s|$)/ });
+      await bankSort.click();
+      await expect(bankSort).toHaveText('Bank ↓');
+      await bankSort.click();
+      await expect(bankSort).toHaveText('Bank ↑');
+      await phone.getByRole('button', { name: /^Received/ }).click();
+      await expect(phone.getByRole('button', { name: /^Received/ })).toHaveAccessibleName(
+        'Received ↓',
+      );
+      await phone
+        .getByRole('textbox', { name: 'Search messages', exact: true })
+        .fill(phoneMerchantIdentifier);
+      await expect(phone.locator('.sms-table tbody tr')).toHaveCount(1);
+      await compactRow
+        .getByRole('button', { name: 'Delete message from SAB', exact: true })
+        .click();
+      await assertPhoneWidth('sms-delete');
+      await phone
+        .getByRole('dialog', { name: 'Delete SMS', exact: true })
+        .getByRole('button', { name: 'Cancel', exact: true })
+        .click();
+      expect(store.get(phoneEvent.id)?.status).toBe('needs_review');
+      await compactRow.locator('.message-preview').click();
+      const compactReview = phone.getByRole('dialog', { name: 'Review message', exact: true });
+      await expect(compactReview.locator('.sms-original p')).toHaveText(phoneMessage);
+      await assertPhoneWidth('compact-message-review');
+      await phone.keyboard.press('Escape');
+      await phone.getByRole('textbox', { name: 'Search messages', exact: true }).fill('');
+      await expect(phone.locator('.sms-table tbody tr')).not.toHaveCount(1);
       await phone.getByRole('button', { name: 'Menu', exact: true }).click();
       await assertPhoneWidth('menu');
       await phone.keyboard.press('Escape');
-      await phone.getByRole('button', { name: reviewTransferMessage, exact: true }).click();
+      await phone
+        .locator(`tr[data-event-id="${reviewTransferEvent.id}"]`)
+        .getByRole('button', { name: 'Review message from SAB', exact: true })
+        .click();
       await assertPhoneWidth('review');
       await phone.getByRole('textbox', { name: 'Notes', exact: true }).scrollIntoViewIfNeeded();
       await assertPhoneWidth('review-notes');

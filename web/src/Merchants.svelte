@@ -66,30 +66,39 @@
   });
 </script>
 
-<div class="page-heading">
+<div class="page-heading merchants-heading">
   <div>
     <span class="eyebrow">FAMILIAR NAMES, FEWER DECISIONS</span>
     <h1>Your merchants<span class="green">.</span></h1>
     <p>Every remembered merchant is one less thing to categorize.</p>
   </div>
   <div class="button-row">
-    <button disabled={busy} onclick={recheck}
-      >{busy ? 'Rechecking…' : 'Recheck Al Rajhi merchants'}</button
+    <button
+      disabled={busy}
+      onclick={recheck}
+      aria-label={busy ? 'Rechecking…' : 'Recheck Al Rajhi merchants'}
+      ><span class="desktop-recheck">{busy ? 'Rechecking…' : 'Recheck Al Rajhi merchants'}</span
+      ><span class="phone-recheck">{busy ? 'Rechecking…' : 'Recheck'}</span></button
     >
     <button class="primary" onclick={() => edit()}
       ><Icon name="plus" size={17} />Add merchant</button
     >
   </div>
 </div>
-<div class="info-box subtle">
-  <Icon name="ai" size={20} /><span
-    >Merchants are shared across all accounts and cards. An identifying phrase matches wherever it
-    appears in the parsed merchant name. Saving the same preferred name combines merchants and their
-    phrases.</span
-  >
+{#snippet matchingGuidance()}
+  Merchants are shared across all accounts and cards. An identifying phrase matches wherever it
+  appears in the parsed merchant name. Saving the same preferred name combines merchants and their
+  phrases.
+{/snippet}
+<div class="info-box subtle merchants-info">
+  <Icon name="ai" size={20} /><span>{@render matchingGuidance()}</span>
 </div>
+<details class="phone-guidance">
+  <summary>How merchant matching works</summary>
+  <p>{@render matchingGuidance()}</p>
+</details>
 {#if error}<div class="error" role="alert">{error}</div>{/if}
-<section class="panel">
+<section class="panel merchants-panel">
   <div class="table-toolbar">
     <div class="search-field">
       <Icon name="search" size={18} /><input
@@ -101,37 +110,41 @@
     <span class="muted small">{filtered.length} merchants</span>
   </div>
   <div class="table-scroll">
-    <table>
+    <table class="merchants-table">
       <thead
         ><tr
           ><th>Preferred name</th><th>Identifying phrases</th><th>Category</th><th>Learned from</th
           ><th>Last updated</th><th></th></tr
         ></thead
       ><tbody
-        >{#each filtered as m (m.id)}<tr
-            ><td
+        >{#each filtered as m (m.id)}<tr class="merchant-row"
+            ><td class="merchant-name"
               ><div class="payee-cell">
                 <span class="merchant-avatar">{m.payee.slice(0, 1).toUpperCase()}</span>
                 <div>
                   <strong>{m.payee}</strong>{#if m.reviewReason}<small>{m.reviewReason}</small>{/if}
                 </div>
               </div></td
-            ><td dir="auto"
+            ><td class="merchant-phrases" dir="auto"
               >{#each m.identifiers as identifier (identifier)}<div>{identifier}</div>{/each}</td
-            ><td
+            ><td class="merchant-category"
               ><span class="tag"
                 >{catalog.categories.find((c: any) => c.id === m.category_id)?.name ??
                   'Uncategorized'}</span
               ></td
-            ><td
-              >{m.source === 'local'
-                ? 'Your edit'
-                : m.source === 'actual'
-                  ? 'Actual history'
-                  : m.source === 'ai'
-                    ? 'AI suggestion'
-                    : 'SMS'}</td
-            ><td class="muted">{when(m.updated_at)}</td><td
+            ><td class="merchant-source"
+              ><span
+                >{m.source === 'local'
+                  ? 'Your edit'
+                  : m.source === 'actual'
+                    ? 'Actual history'
+                    : m.source === 'ai'
+                      ? 'AI suggestion'
+                      : 'SMS'}</span
+              ><time class="phone-updated muted" datetime={m.updated_at}>{when(m.updated_at)}</time
+              ></td
+            ><td class="merchant-updated muted">{when(m.updated_at)}</td><td
+              class="merchant-actions"
               ><div class="button-row">
                 <button disabled={busy} onclick={() => edit(m)}
                   >{m.reviewReason ? 'Review' : 'Edit'}</button
@@ -174,7 +187,9 @@
       >
     </div>
     <div class="panel-body">
-      <p>Remove {deleting.payee} and its saved identifiers from sms2actual?</p>
+      <p class="merchant-delete-message">
+        Remove <bdi dir="auto">{deleting.payee}</bdi> and its saved identifiers from sms2actual?
+      </p>
       <p>
         Actual keeps the payee and its transactions. History refreshes will keep this merchant
         removed. You can add its identifiers again to restore it.
@@ -193,3 +208,175 @@
     onsaved={saved}
     onclose={() => (form = null)}
   />{/if}
+
+<style>
+  .merchant-delete-message {
+    overflow-wrap: anywhere;
+  }
+  .phone-updated,
+  .phone-recheck,
+  .phone-guidance {
+    display: none;
+  }
+
+  @media (max-width: 720px) {
+    .merchants-heading {
+      gap: 10px;
+      margin-bottom: 8px;
+    }
+    .merchants-heading .eyebrow,
+    .merchants-heading p {
+      display: none;
+    }
+    .merchants-heading .button-row {
+      flex-basis: 100%;
+      gap: 8px;
+    }
+    .merchants-heading button {
+      min-height: 34px;
+      padding: 7px 9px;
+      font-size: 11px;
+    }
+    .merchants-info,
+    .desktop-recheck {
+      display: none;
+    }
+    .phone-recheck {
+      display: inline;
+    }
+    .phone-guidance {
+      display: block;
+      margin: 0 0 8px;
+      padding-top: 0;
+      border-top: 0;
+      color: var(--muted);
+      font-size: 11px;
+    }
+    .phone-guidance summary {
+      padding-block: 4px;
+      font-size: 11px;
+    }
+    .phone-guidance[open] > summary {
+      margin-bottom: 5px;
+    }
+    .phone-guidance p {
+      line-height: 1.6;
+    }
+    .merchants-panel .table-toolbar {
+      padding: 10px 12px;
+      gap: 8px;
+    }
+    .merchants-panel .search-field {
+      flex: 1;
+      min-width: 0;
+    }
+    .merchants-panel .search-field input {
+      min-width: 0;
+      width: 100%;
+    }
+    .merchants-panel .table-toolbar > span {
+      flex-shrink: 0;
+      font-size: 10px;
+    }
+    .merchants-panel .table-scroll {
+      overflow: visible;
+    }
+    .merchants-table,
+    .merchants-table tbody {
+      display: block;
+      width: 100%;
+      min-width: 0;
+    }
+    .merchants-table thead {
+      display: none;
+    }
+    .merchant-row {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      grid-template-areas:
+        'name actions'
+        'category actions'
+        'phrases phrases'
+        'source source';
+      align-items: start;
+      gap: 5px 10px;
+      padding: 11px 12px;
+    }
+    .merchant-row + .merchant-row {
+      border-top: 1px solid var(--line);
+    }
+    .merchant-row td {
+      display: block;
+      min-width: 0;
+      border: 0;
+      padding: 0;
+      overflow-wrap: anywhere;
+    }
+    .merchant-name {
+      grid-area: name;
+    }
+    .merchant-name .payee-cell {
+      gap: 7px;
+      min-width: 0;
+      align-items: flex-start;
+    }
+    .merchant-name .payee-cell > div {
+      min-width: 0;
+    }
+    .merchant-name .merchant-avatar {
+      width: 25px;
+      height: 25px;
+      border-radius: 6px;
+      font-size: 11px;
+    }
+    .merchant-name strong {
+      display: block;
+      font-size: 12px;
+    }
+    .merchant-name small {
+      font-size: 10px;
+    }
+    .merchant-category {
+      grid-area: category;
+    }
+    .merchant-category .tag {
+      max-width: 100%;
+      white-space: normal;
+      font-size: 10px;
+    }
+    .merchant-phrases {
+      grid-area: phrases;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .merchant-row .merchant-source {
+      display: flex;
+      grid-area: source;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 3px 10px;
+      color: var(--muted);
+      font-size: 10px;
+    }
+    .phone-updated {
+      display: inline;
+    }
+    .merchant-row .merchant-updated {
+      display: none;
+    }
+    .merchant-actions {
+      grid-area: actions;
+    }
+    .merchant-actions .button-row {
+      flex-direction: column;
+      align-items: stretch;
+      gap: 3px;
+    }
+    .merchant-actions button {
+      min-height: 30px;
+      padding: 5px 8px;
+      font-size: 11px;
+    }
+  }
+</style>

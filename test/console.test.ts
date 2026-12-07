@@ -843,6 +843,117 @@ describe('console access and APIs', () => {
     }
     await app.close();
   });
+  it('summarizes retained transactions and current template previews without importing or changing review messages', async () => {
+    const { app, headers, store, settings, actual, imports } = await server();
+    const sync = vi.spyOn(actual, 'sync');
+    const transactions = vi.spyOn(actual, 'transactions');
+    const utility = store.merchants.save(undefined, 'Preferred Utility', ['شركة تجريبية'], null);
+    const reviewedMerchant = store.merchants.save(undefined, 'Reviewed merchant', ['MANUAL'], null);
+    settings.set('templates', [
+      {
+        id: 'sadad-summary',
+        name: 'SADAD utility',
+        bank: 'alrajhi',
+        kind: 'purchase',
+        enabled: true,
+        pattern:
+          'سداد فاتورة\nمن:{suffix}\nمبلغ:{sar} {amount}\nمفوتر:002\nالخدمة:{merchant}\nالفاتورة:{variable}\n{date}',
+      },
+    ]);
+    const message =
+      'سداد فاتورة\nمن:1234\nمبلغ:SAR 206.67\nمفوتر:002\nالخدمة:شركة تجريبية\nالفاتورة:000123\n7/12/26 08:33';
+    for (const [id, sender, text, status] of [
+      ['preview', 'AlRajhiBank', message, 'unsupported_format'],
+      ['stored', 'AlRajhiBank', message, 'imported'],
+      ['incomplete', 'AlRajhiBank', message, 'needs_review'],
+      ['unknown-amount', 'AlRajhiBank', message, 'needs_review'],
+      ['pending-review', 'AlRajhiBank', message, 'queued'],
+      ['malformed-money', 'AlRajhiBank', message.replace('206.67', '9'.repeat(24)), 'needs_review'],
+      ['senderless', '', 'AlRajhi Card 1234 Purchase SAR 25 at Coffee', 'needs_review'],
+      ['partial', 'SAB', 'تنبيه جديد ١٢٥٫٥٠ SR\nمن١٢٣٤\nرصيد:٩٠٠٠ SR', 'needs_review'],
+      ['ignored', 'SAB', 'OTP verification code 1234 Purchase SAR 25 at Coffee', 'ignored'],
+      ['unknown-sender', 'Friend', message, 'queued'],
+    ] as const) {
+      store.enqueue({ eventId: id, sender, message: text, receivedAt: now });
+      store.update(id, status);
+    }
+    store.update('stored', 'imported', {
+      parsed: {
+        bank: 'alrajhi',
+        kind: 'refund',
+        amountCents: 17918,
+        feeCents: 0,
+        payee: 'Previous preferred name',
+        occurredAt: now,
+        note: '',
+        importCategoryId: 'food',
+      },
+    });
+    store.db
+      .prepare('INSERT INTO console_overrides(event_id,value) VALUES(?,?)')
+      .run('stored', JSON.stringify({ merchantId: reviewedMerchant.id }));
+    store.db.prepare('INSERT INTO console_overrides(event_id,value) VALUES(?,?)').run(
+      'pending-review',
+      JSON.stringify({
+        merchantId: reviewedMerchant.id,
+        transaction: {
+          bank: 'sab',
+          kind: 'transfer_out',
+          amountCents: -5029,
+          principalCents: -5000,
+          feeCents: 29,
+          payee: 'MANUAL',
+          occurredAt: now,
+          note: '',
+        },
+      }),
+    );
+    store.update('incomplete', 'needs_review', { parsed: { amountCents: -30000 } });
+    store.update('unknown-amount', 'needs_review', { parsed: { amountCents: null } });
+    const beforeEvents = store.db.prepare('SELECT * FROM events ORDER BY id').all();
+    const beforeMerchants = store.merchants.list();
+    const merchantList = vi.spyOn(store.merchants, 'list');
+    const merchantFind = vi.spyOn(store.merchants, 'find');
+    const merchantGet = vi.spyOn(store.merchants, 'get');
+    const response = await app.inject({ url: '/api/console/events', headers });
+    expect(response.statusCode, response.body).toBe(200);
+    const summaries = Object.fromEntries(
+      response
+        .json()
+        .events.map((event: { id: string; summary: unknown }) => [event.id, event.summary]),
+    );
+    expect(summaries).toEqual({
+      preview: { bank: 'alrajhi', kind: 'purchase', payee: utility.payee, amountCents: -20667 },
+      stored: {
+        bank: 'alrajhi',
+        kind: 'refund',
+        payee: reviewedMerchant.payee,
+        amountCents: 17918,
+      },
+      incomplete: { bank: 'alrajhi', kind: 'purchase', payee: utility.payee, amountCents: -30000 },
+      'unknown-amount': { bank: 'alrajhi', kind: 'purchase', payee: utility.payee },
+      'pending-review': {
+        bank: 'sab',
+        kind: 'transfer_out',
+        payee: reviewedMerchant.payee,
+        amountCents: -5029,
+      },
+      'malformed-money': { bank: 'alrajhi' },
+      senderless: { bank: 'alrajhi', kind: 'purchase', payee: 'Coffee', amountCents: -2500 },
+      partial: { bank: 'sab', amountCents: 12550 },
+      ignored: { bank: 'sab' },
+      'unknown-sender': {},
+    });
+    expect(merchantList).not.toHaveBeenCalled();
+    expect(merchantFind).toHaveBeenCalledTimes(2);
+    expect(merchantGet).toHaveBeenCalledTimes(1);
+    expect(store.db.prepare('SELECT * FROM events ORDER BY id').all()).toEqual(beforeEvents);
+    expect(store.merchants.list()).toEqual(beforeMerchants);
+    expect(imports).not.toHaveBeenCalled();
+    expect(sync).not.toHaveBeenCalled();
+    expect(transactions).not.toHaveBeenCalled();
+    await app.close();
+  });
   it('refreshes from Actual before reading balances and includes new transactions after Riyadh midnight', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-11-05T21:01:00Z'));
