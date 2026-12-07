@@ -169,7 +169,7 @@ export class Processor {
       ? (JSON.parse(manualRow.value) as {
           transaction: ParsedTransaction;
           accountId: string;
-          categoryId?: string;
+          categoryId?: string | null;
           merchant?: string;
           merchantId?: string;
         })
@@ -278,15 +278,18 @@ export class Processor {
         templateCategory ??
         (tx.kind === 'fee' ? this.config.bankFeesCategoryId : undefined))
       : undefined;
+    if (manual?.categoryId === null) selectedCategory = undefined;
     const skippedReason = transferTarget
       ? 'linked_transfer'
-      : selectedCategory
-        ? 'preselected_category'
-        : tx.kind === 'withdrawal'
-          ? 'withdrawal'
-          : sharedMerchant?.conflict
-            ? 'merchant_conflict'
-            : merchantReviewReason(tx.payee);
+      : manual?.categoryId === null
+        ? 'reviewed_uncategorized'
+        : selectedCategory
+          ? 'preselected_category'
+          : tx.kind === 'withdrawal'
+            ? 'withdrawal'
+            : sharedMerchant?.conflict
+              ? 'merchant_conflict'
+              : merchantReviewReason(tx.payee);
     if (!skippedReason) {
       const mapping = this.merchantResolver.lookup(tx.payee, manual?.merchantId);
       if (mapping) {

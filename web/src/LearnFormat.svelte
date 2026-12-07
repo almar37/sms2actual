@@ -1,9 +1,10 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import { api, actions } from './api.js';
+  import AnnotationHelp from './AnnotationHelp.svelte';
   import {
     patternFromSelections,
-    selectionError,
+    selectionFieldError,
     selectionFields,
     type TemplateSelections,
     type SelectionField,
@@ -22,9 +23,11 @@
     ),
     field = $state<SelectionField | ''>(''),
     selectedText = $state<{ value: string; start: number } | null>(null),
+    assignmentError = $state(''),
     busy = $state(false),
     error = $state('');
   const templateActions = [...actions, ['ignored', 'Ignore']] as const;
+  const displayedMessage = $derived((event.input.message as string).replace(/\r\n?/g, '\n'));
   const editableFields = selectionFields.filter((key) => key !== 'date');
   const labels: Record<SelectionField, string> = {
     amount: 'Amount',
@@ -34,7 +37,7 @@
     fee: 'Fee',
     to: 'Counterparty suffix',
     date: 'Changing message text',
-    invoice: 'Changing invoice number',
+    variable: 'Changing text',
     sar: 'SAR currency (SR or SAR)',
   };
   const draft = $derived.by(() => {
@@ -48,21 +51,37 @@
   const pattern = $derived(draft.pattern);
   function capture(e: Event) {
     const input = e.currentTarget as HTMLTextAreaElement;
+    if (document.activeElement !== input && e.type !== 'blur') return;
+    if (e.type === 'blur' && input.selectionEnd === input.selectionStart) return;
+    // Textareas expose LF offsets even when the received SMS contains CRLF.
+    const raw = event.input.message as string;
+    const rawOffset = (offset: number) => {
+      let index = 0;
+      for (let position = 0; position < offset; position++) {
+        index += raw.slice(index, index + 2) === '\r\n' ? 2 : 1;
+      }
+      return index;
+    };
+    const start = rawOffset(input.selectionStart),
+      end = rawOffset(input.selectionEnd);
     selectedText =
-      input.selectionEnd > input.selectionStart
+      end > start
         ? {
-            value: input.value.slice(input.selectionStart, input.selectionEnd),
-            start: input.selectionStart,
+            value: raw.slice(start, end),
+            start,
           }
         : null;
+    assignmentError = '';
   }
   function useSelection() {
-    if (selectedText && field) values[field] = { ...selectedText };
-    error = '';
+    if (!selectedText || !field) return;
+    assignmentError = selectionFieldError(event.input.message, field, selectedText) ?? '';
+    if (!assignmentError) values[field] = { ...selectedText };
   }
   function update(key: SelectionField, value: string) {
     if (value) values[key] = { value };
     else delete values[key];
+    assignmentError = '';
     error = '';
   }
   async function save(e: SubmitEvent) {
@@ -103,22 +122,36 @@
     >Received SMS — select a value<textarea
       rows="6"
       readonly
-      value={event.input.message}
+      value={displayedMessage}
       onselect={capture}
+      onselectionchange={capture}
+      onpointerup={capture}
+      onkeyup={capture}
+      onblur={capture}
       dir="auto"></textarea></label
   >
   {#if kind !== 'ignored'}<div class="field-inserter">
       <label
-        >Assign selected text to<select bind:value={field}
+        >Assign selected text to<select bind:value={field} onchange={() => (assignmentError = '')}
           ><option value="" disabled>Choose a field</option
           >{#each editableFields as key (key)}<option value={key}>{labels[key]}</option
             >{/each}</select
         ></label
       >
-      <button type="button" disabled={!selectedText || !field} onclick={useSelection}
-        >Use selected text</button
+      <button
+        type="button"
+        disabled={!selectedText || !field}
+        aria-describedby={assignmentError ? 'learn-selection-error' : undefined}
+        onclick={useSelection}>Use selected text</button
       >
-    </div>{/if}
+    </div>
+    {#if assignmentError}<div class="error" role="alert" id="learn-selection-error">
+        {assignmentError}
+      </div>{/if}
+    {#if selectedText}<p class="selection-preview muted small" aria-live="polite">
+        Selected text <bdi>{selectedText.value}</bdi>
+      </p>{/if}
+    <AnnotationHelp />{/if}
   <form onsubmit={save}>
     <div class="form-grid">
       <label
@@ -147,23 +180,27 @@
       >
       {#if kind !== 'ignored'}{#each editableFields as key (key)}
           {@const invalid = values[key]
-            ? selectionError(event.input.message, values[key]!)
+            ? selectionFieldError(event.input.message, key, values[key]!)
             : undefined}
           <label
-            >{labels[key]}{key !== 'amount' &&
-            !(key === 'merchant' && ['purchase', 'refund'].includes(kind))
-              ? ' (optional)'
-              : ''}
+            ><span id={'learn-label-' + key}
+              >{labels[key]}{key !== 'amount' &&
+              !(key === 'merchant' && ['purchase', 'refund'].includes(kind))
+                ? ' (optional)'
+                : ''}</span
+            >
             <input
+              id={'learn-field-' + key}
               value={values[key]?.value ?? ''}
+              aria-labelledby={'learn-label-' + key}
               aria-invalid={Boolean(invalid)}
               aria-describedby={invalid ? 'learn-error-' + key : undefined}
               required={key === 'amount' ||
                 (key === 'merchant' && ['purchase', 'refund'].includes(kind))}
               oninput={(e) => update(key, e.currentTarget.value)}
             />
-            {#if key === 'invoice'}<small
-                >Invoice numbers may vary between matches and are ignored during import.</small
+            {#if key === 'variable'}<small
+                >Use for changing text such as invoice numbers. This text is ignored during import.</small
               >{:else if key === 'sar'}<small
                 >Select SR or SAR so either spelling matches future messages.</small
               >{/if}
@@ -205,3 +242,27 @@
     </div>
   </form>
 </section>
+
+<style>
+  .field-inserter {
+    align-items: flex-end;
+    flex-wrap: wrap;
+  }
+  .field-inserter label {
+    flex: 1 1 190px;
+    margin-bottom: 0;
+  }
+  .field-inserter select {
+    width: 100%;
+    min-width: 0;
+  }
+  .field-inserter button {
+    flex: 0 0 auto;
+  }
+  .selection-preview {
+    overflow-wrap: anywhere;
+  }
+  .selection-preview bdi {
+    color: var(--ink);
+  }
+</style>

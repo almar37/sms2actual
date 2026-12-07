@@ -425,7 +425,7 @@ export function registerConsole(
       .get(event.id) as { value: string } | undefined;
     const manual = readJson(override?.value ?? null) as {
       accountId?: string;
-      categoryId?: string;
+      categoryId?: string | null;
       merchantId?: string;
     } | null;
     const manualAccount = options.config.accounts.find(
@@ -506,20 +506,28 @@ export function registerConsole(
           actualState.form.kind !== 'withdrawal'
         : view.categoryNeedsAttention,
       actualSync: imported
-        ? { form: actualState?.form, revision: actualState?.revision, error: syncError }
+        ? {
+            form: actualState?.form,
+            revision: actualState?.revision,
+            revisionWithoutPayee: actualState?.revisionWithoutPayee,
+            error: syncError,
+          }
         : null,
       sourceBank: options.config.banks.find((bank) => bank.id === hints?.bank)?.name ?? null,
       sourceAccountId: manualAccount?.id ?? (accounts.length === 1 ? accounts[0]!.id : null),
       targetAccountId,
+      categoryExplicitlyCleared: manual?.categoryId === null,
       categoryId: imported
         ? (categoryId ?? null)
-        : (manual?.categoryId ??
-          suggestion?.categoryId ??
-          (knownMerchant?.name_confirmed &&
-          !knownMerchant.conflict &&
-          knownMerchant.category_priority >= 2
-            ? knownMerchant.category_id
-            : null)),
+        : manual?.categoryId === null
+          ? null
+          : (manual?.categoryId ??
+            suggestion?.categoryId ??
+            (knownMerchant?.name_confirmed &&
+            !knownMerchant.conflict &&
+            knownMerchant.category_priority >= 2
+              ? knownMerchant.category_id
+              : null)),
       categorySuggestion: suggestion
         ? {
             ...suggestion,
@@ -618,7 +626,7 @@ export function registerConsole(
       feeCents: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).default(0),
       payee: z.string().trim().max(100),
       merchantId: z.string().min(1).optional(),
-      categoryId: z.string().optional(),
+      categoryId: z.string().nullable().optional(),
       targetAccountId: z.string().optional(),
       occurredAt: z.string().datetime({ offset: true }),
       notes: z.string().max(4000).optional(),
@@ -664,7 +672,7 @@ export function registerConsole(
       body.merchantId = merchant.id;
     }
     const account = options.config.accounts.find((a) => a.id === body.accountId);
-    if (!account || !(await validateCategory(body.categoryId)))
+    if (!account || !(await validateCategory(body.categoryId ?? undefined)))
       return reply
         .code(400)
         .send({ error: 'Choose a configured account and an existing category' });
@@ -749,7 +757,11 @@ export function registerConsole(
     store.db.transaction(() => {
       const savedMerchant =
         !linked && body.payee && !merchantReviewReason(body.payee)
-          ? store.merchants.review(merchant?.id, body.payee, body.categoryId || undefined)
+          ? store.merchants.review(
+              merchant?.id,
+              body.payee,
+              body.categoryId === null ? null : body.categoryId || undefined,
+            )
           : undefined;
       store.db
         .prepare(
@@ -760,7 +772,7 @@ export function registerConsole(
           JSON.stringify({
             transaction,
             accountId: body.accountId,
-            categoryId: body.categoryId || undefined,
+            categoryId: body.categoryId === null ? null : body.categoryId || undefined,
             merchant: body.payee,
             merchantId: savedMerchant?.id,
           }),
@@ -793,15 +805,20 @@ export function registerConsole(
         kind: templateActionSchema,
         flaggedStrings: flaggedStringsSchema.optional(),
         categoryId: z.string().optional(),
-        selections: z.record(
-          z.enum(selectionFields),
-          z
-            .object({
-              value: z.string().min(1).max(4000),
-              start: z.number().int().nonnegative().optional(),
-            })
-            .strict(),
-        ),
+        selections: z
+          .record(
+            z.enum([...selectionFields, 'invoice']),
+            z
+              .object({
+                value: z.string().min(1).max(4000),
+                start: z.number().int().nonnegative().optional(),
+              })
+              .strict(),
+          )
+          .refine((selections) => !(selections.invoice && selections.variable))
+          .transform(({ invoice, ...selections }) =>
+            invoice ? { ...selections, variable: invoice } : selections,
+          ),
       })
       .strict()
       .safeParse(req.body);

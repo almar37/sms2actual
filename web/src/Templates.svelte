@@ -3,6 +3,7 @@
   import { api, actions } from './api.js';
   import { selectionFields } from '../../src/template-selection.js';
   import Icon from './Icon.svelte';
+  import AnnotationHelp from './AnnotationHelp.svelte';
   let { catalog, notify }: { catalog: any; notify: (message: string) => void } = $props();
   let data = $state<any>({ templates: [], grammar: [], bankTemplates: [] }),
     editor = $state(false),
@@ -210,6 +211,7 @@
     ><Icon name="plus" size={16} />Create template</button
   >
 </div>
+{#if !editor}<AnnotationHelp />{/if}
 {#if error && !editor}<div class="error" role="alert">{error}</div>{/if}
 {#if editor}<section
     class="panel template-builder"
@@ -317,8 +319,8 @@
               <label
                 >Replace selected text with<select bind:value={selectedField}
                   >{#each fieldsForKind as field (field)}<option value={field}
-                      >{'{' + field + '}'}{field === 'invoice'
-                        ? ' — changing invoice number'
+                      >{'{' + field + '}'}{field === 'variable'
+                        ? ' — changing text'
                         : field === 'sar'
                           ? ' — SR / SAR'
                           : ''}</option
@@ -331,9 +333,10 @@
               the bank’s fixed wording. Use {'{suffix}'} for the receiving account on transfer-in messages
               and {'{to}'} for the payer account suffix. With flagged phrases, leave the pattern empty
               to use the shared extractors. {'{date}'} captures text while the transaction uses the SMS
-              arrival time. Use {'{invoice}'} for a changing invoice number, which is ignored during import,
-              and {'{sar}'} for either SR or SAR.</small
-            >{/if}
+              arrival time. Use {'{variable}'} for changing text such as invoice numbers, which is ignored
+              during import, and {'{sar}'} for either SR or SAR.</small
+            >
+            <AnnotationHelp />{/if}
         </div>
       </div>
       <div class="form-grid three">

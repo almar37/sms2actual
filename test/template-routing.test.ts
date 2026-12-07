@@ -109,7 +109,7 @@ describe('saved Al Rajhi SADAD templates', () => {
     kind: 'purchase',
     flaggedStrings: undefined,
     pattern:
-      'سداد فاتورة\nمن:{suffix}\nمبلغ:{sar} {amount}\nمفوتر:002\nالخدمة:{merchant}\nالفاتورة:{invoice}\n{date}',
+      'سداد فاتورة\nمن:{suffix}\nمبلغ:{sar} {amount}\nمفوتر:002\nالخدمة:{merchant}\nالفاتورة:{variable}\n{date}',
   });
   const message = (currency: string, invoice: string) =>
     `سداد فاتورة\nمن:1234\nمبلغ:${currency} 206.67\nمفوتر:002\nالخدمة:الشركة السعودية للكهرباء\nالفاتورة:${invoice}\n\u061c7/12/26 08:33`;
@@ -120,6 +120,7 @@ describe('saved Al Rajhi SADAD templates', () => {
     ['SR', '000123456789'],
     ['SAR', '987654321012'],
     ['sar', '٠٠١٢٣٤٥٦٧٨٩٠'],
+    ['SAR', 'INV-987654'],
   ])('matches %s with invoice %s using the same saved template', (currency, invoice) => {
     const result = parseSadad(message(currency, invoice));
     expect(result).toMatchObject({
@@ -135,17 +136,16 @@ describe('saved Al Rajhi SADAD templates', () => {
       },
     });
     if (result.type === 'transaction') {
-      expect(result.transaction).not.toHaveProperty('invoice');
+      expect(result.transaction).not.toHaveProperty('variable');
       expect(result.transaction).not.toHaveProperty('sar');
     }
   });
 
   it.each([
     ['USD', '000123456789'],
-    ['SAR', '123ABC'],
-    ['SAR', '123.45'],
+    ['SAR', 'one\ntwo'],
     ['SAR', ''],
-    ['SAR', '1'.repeat(65)],
+    ['SAR', '1'.repeat(301)],
   ])('holds malformed %s / %s messages for review', (currency, invoice) => {
     expect(parseSadad(message(currency, invoice))).toMatchObject({
       type: 'needs_review',

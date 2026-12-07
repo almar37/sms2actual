@@ -1,8 +1,8 @@
 // Native dialogs contain keyboard focus and return it to the trigger on close.
-export function modal(node: HTMLDialogElement) {
+export function modal(node: HTMLDialogElement, canDismiss: () => boolean = () => true) {
   node.showModal();
   const dismiss = (event: MouseEvent) => {
-    if (event.target !== node) return;
+    if (event.target !== node || !canDismiss()) return;
     const bounds = node.getBoundingClientRect();
     if (
       event.clientX < bounds.left ||

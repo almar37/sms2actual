@@ -22,13 +22,14 @@ export interface MessageEdit {
   feeCents: number;
   payee: string;
   merchantId?: string;
-  categoryId?: string;
+  categoryId?: string | null;
   targetAccountId?: string;
   occurredAt: string;
   notes?: string;
 }
 export interface MessageActualState {
   revision: string;
+  revisionWithoutPayee: string;
   principal: HistoricalTransaction;
   fee?: HistoricalTransaction;
   combinedFee: boolean;
@@ -279,6 +280,7 @@ export async function readMessageActual(
       ).toISO()!;
   return {
     revision: revision(principal, fee),
+    revisionWithoutPayee: revision({ ...principal, payeeName: undefined }, fee),
     principal,
     fee,
     combinedFee,
@@ -324,7 +326,7 @@ export async function saveMessageActual(
         date: occurredAt.slice(0, 10),
         amount: -edit.feeCents,
         payee_name: 'Bank Fees',
-        category: linked ? config.bankFeesCategoryId : edit.categoryId,
+        category: linked ? config.bankFeesCategoryId : (edit.categoryId ?? undefined),
         notes: edit.notes ?? '',
         imported_id: `sms-edit:${event.id}:fee`,
       },

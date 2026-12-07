@@ -1,5 +1,5 @@
 /** Isolated browser smoke test: in-memory SQLite, fake Actual adapter, no external services. */
-import { chromium, expect } from '@playwright/test';
+import { chromium, expect, type Locator, type Page } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { EventStore } from '../src/db.js';
@@ -77,6 +77,14 @@ const suggestedEvent = store.enqueue({
   receivedAt: '2026-11-11T20:10:00+03:00',
 });
 store.update(suggestedEvent.id, 'unsupported_format', { parserReason: 'unrecognized_template' });
+const sadadMessage =
+  'سداد فاتورة\r\nمن:1234\r\nمبلغ:SAR 206.67\r\nمفوتر:002\r\nالخدمة:شركة تجريبية\r\nالفاتورة:000123456789\r\n7/12/26 08:33';
+const sadadEvent = store.enqueue({
+  sender: 'AlRajhiBank',
+  message: sadadMessage,
+  receivedAt: '2026-12-07T05:32:25.896Z',
+});
+store.update(sadadEvent.id, 'unsupported_format', { parserReason: 'malformed_notification' });
 
 for (let i = 0; i < 9; i++) {
   const input = {
@@ -366,6 +374,106 @@ try {
   page.on('pageerror', (error) => errors.push(error.message));
   const artifactDir = process.env.WEB_SMOKE_ARTIFACT_DIR ?? '/tmp/sms2actual-web-smoke';
   await mkdir(artifactDir, { recursive: true });
+  const checkAnnotations = async (container: Locator) => {
+    const reference = container.locator('.annotation-help');
+    await reference.locator('summary').click();
+    await expect(reference.locator('dt code')).toHaveText([
+      '{amount}',
+      '{merchant}',
+      '{suffix}',
+      '{balance}',
+      '{fee}',
+      '{to}',
+      '{date}',
+      '{variable}',
+      '{sar}',
+    ]);
+    await expect(reference).not.toContainText('{invoice}');
+    await reference.locator('summary').click();
+  };
+  const checkSadadSelection = async (target: Page) => {
+    await target.getByRole('button', { name: /سداد فاتورة/ }).click();
+    const teaching = target.locator('.learn-format');
+    await checkAnnotations(teaching);
+    const message = teaching.getByRole('textbox', { name: 'Received SMS — select a value' });
+    const assign = teaching.getByRole('combobox', { name: 'Assign selected text to' });
+    const useSelection = teaching.getByRole('button', { name: 'Use selected text' });
+    const amount = teaching.getByRole('textbox', { name: 'Amount', exact: true });
+    await amount.fill('');
+    await message.evaluate((element: HTMLTextAreaElement) => {
+      element.focus();
+      element.setSelectionRange(0, 'سداد فاتورة'.length);
+    });
+    await assign.selectOption('amount');
+    await useSelection.click();
+    await expect(amount).not.toHaveValue('سداد فاتورة');
+    await message.scrollIntoViewIfNeeded();
+    const numericText = await message.evaluate((element: HTMLTextAreaElement) => {
+      const bounds = element.getBoundingClientRect(),
+        computed = getComputedStyle(element),
+        mirror = document.createElement('div');
+      for (const property of computed)
+        mirror.style.setProperty(property, computed.getPropertyValue(property));
+      Object.assign(mirror.style, {
+        position: 'fixed',
+        top: bounds.top + 'px',
+        left: bounds.left + 'px',
+        width: bounds.width + 'px',
+        height: bounds.height + 'px',
+        visibility: 'hidden',
+        pointerEvents: 'none',
+        margin: '0',
+        whiteSpace: 'pre-wrap',
+        unicodeBidi: 'plaintext',
+      });
+      mirror.lang = 'ar';
+      mirror.textContent = element.value;
+      element.parentElement!.append(mirror);
+      mirror.scrollTop = element.scrollTop;
+      const range = document.createRange(),
+        start = element.value.indexOf('206.67');
+      range.setStart(mirror.firstChild!, start);
+      range.setEnd(mirror.firstChild!, start + 6);
+      const textBounds = range.getBoundingClientRect();
+      mirror.remove();
+      return {
+        left: textBounds.left + 0.5,
+        right: textBounds.right - 0.5,
+        y: textBounds.top + textBounds.height / 2,
+      };
+    });
+    await target.mouse.move(numericText.left, numericText.y);
+    await target.mouse.down();
+    await target.mouse.move(numericText.right, numericText.y, { steps: 12 });
+    await target.mouse.up();
+    expect(
+      await message.evaluate((element: HTMLTextAreaElement) =>
+        element.value.slice(element.selectionStart, element.selectionEnd),
+      ),
+    ).toBe('206.67');
+    await assign.focus();
+    await assign.press('End');
+    await assign.press('Home');
+    await expect(assign).toHaveValue('amount');
+    await useSelection.click();
+    await expect(amount).toHaveValue('206.67');
+    await expect(amount).toHaveAttribute('aria-invalid', 'false');
+    const buttonBounds = await useSelection.boundingBox();
+    const selectBounds = await assign.boundingBox();
+    expect(buttonBounds!.height).toBeLessThanOrEqual(selectBounds!.height + 2);
+    await message.evaluate((element: HTMLTextAreaElement) => {
+      element.focus();
+      const start = element.value.indexOf('000123456789');
+      element.setSelectionRange(start, start + 12);
+    });
+    await assign.selectOption('variable');
+    await useSelection.click();
+    await expect(teaching.getByRole('textbox', { name: /^Changing text/ })).toHaveValue(
+      '000123456789',
+    );
+    await target.keyboard.press('Escape');
+    expect(store.get(sadadEvent.id)?.status).toBe('unsupported_format');
+  };
   await page.goto(origin);
   await expect(page.getByLabel('Username')).toHaveCount(0);
   await expect(page.getByLabel('Email address')).toHaveCount(0);
@@ -474,16 +582,71 @@ try {
   await expect(transferReview.getByRole('combobox', { name: /^Category/ })).toHaveValue(
     'groceries',
   );
+  const inlineMerchantEditor = page.getByRole('dialog', { name: 'Edit merchant', exact: true });
+  const editReviewMerchant = transferReview.getByRole('button', {
+    name: 'Edit merchant',
+    exact: true,
+  });
+  const reviewNotes = transferReview.getByRole('textbox', { name: 'Notes', exact: true });
+  await reviewNotes.fill('Draft survives merchant edits');
+  await editReviewMerchant.click();
+  await expect(inlineMerchantEditor.getByLabel('Identifying phrases')).toHaveValue('BAKERY_ALIAS');
+  await inlineMerchantEditor.getByLabel('Preferred name / payee').fill('Discard this name');
+  await page.keyboard.press('Escape');
+  await expect(inlineMerchantEditor).toHaveCount(0);
+  await expect(transferReview).toBeVisible();
+  await expect(merchantPicker).toHaveValue('Review Bakery');
+  await expect(reviewNotes).toHaveValue('Draft survives merchant edits');
+  await editReviewMerchant.click();
+  await inlineMerchantEditor.getByLabel('Preferred name / payee').fill('Review Bakery Updated');
+  await inlineMerchantEditor
+    .getByRole('combobox', { name: 'Category', exact: true })
+    .selectOption('food');
+  await inlineMerchantEditor.getByRole('button', { name: 'Save merchant', exact: true }).click();
+  await expect(inlineMerchantEditor).toHaveCount(0);
+  await expect(merchantPicker).toHaveValue('Review Bakery Updated');
+  await expect(transferReview.getByRole('combobox', { name: /^Category/ })).toHaveValue('food');
+  expect(store.merchants.find('BAKERY_ALIAS')?.payee).toBe('Review Bakery Updated');
+  await editReviewMerchant.click();
+  await inlineMerchantEditor
+    .getByRole('combobox', { name: 'Category', exact: true })
+    .selectOption('');
+  await inlineMerchantEditor.getByRole('button', { name: 'Save merchant', exact: true }).click();
+  await expect(inlineMerchantEditor).toHaveCount(0);
+  await expect(transferReview.getByRole('combobox', { name: /^Category/ })).toHaveValue(
+    '__uncategorized',
+  );
+  await expect(reviewNotes).toHaveValue('Draft survives merchant edits');
+  await expect(transferReview.getByRole('spinbutton', { name: /^Amount/ })).toHaveValue('200');
+  await expect(transferReview.getByRole('spinbutton', { name: /^Fees/ })).toHaveValue('0.29');
   await merchantPicker.fill('Water Provider');
   await expect(transferReview).toContainText(
     'No saved merchant matches. Save to create this merchant.',
   );
+  await editReviewMerchant.click();
+  await expect(inlineMerchantEditor.getByLabel('Identifying phrases')).toHaveValue(
+    'Water Provider',
+  );
+  await inlineMerchantEditor.getByLabel('Preferred name / payee').fill('Water Utility');
+  await inlineMerchantEditor.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(merchantPicker).toHaveValue('Water Provider');
+  expect(store.merchants.find('Water Provider')).toBeUndefined();
+  await editReviewMerchant.click();
+  await inlineMerchantEditor.getByLabel('Preferred name / payee').fill('Water Utility');
+  await inlineMerchantEditor
+    .getByRole('combobox', { name: 'Category', exact: true })
+    .selectOption('food');
+  await inlineMerchantEditor.getByRole('button', { name: 'Save merchant', exact: true }).click();
+  await expect(inlineMerchantEditor).toHaveCount(0);
+  await expect(merchantPicker).toHaveValue('Water Utility');
+  await expect(transferReview.getByRole('combobox', { name: /^Category/ })).toHaveValue('food');
+  expect(store.merchants.find('Water Provider')?.payee).toBe('Water Utility');
   await transferReview.getByRole('textbox', { name: /^Notes/ }).focus();
   await expect(transferReview).toContainText('Source bank:');
   const transferCategory = transferReview.getByRole('combobox', { name: /^Category/ });
   await transferCategory.selectOption('food');
   const transferNotes = transferReview.getByRole('textbox', { name: /^Notes/ });
-  await expect(transferNotes).toHaveValue('Reviewed in sms2actual');
+  await expect(transferNotes).toHaveValue('Draft survives merchant edits');
   await transferNotes.fill('Water bill\nNovember 2026');
   await transferReview.getByRole('combobox', { name: /^Payee account/ }).selectOption('savings');
   await expect(transferCategory).toHaveCount(0);
@@ -491,6 +654,13 @@ try {
   await transferReview.getByRole('combobox', { name: /^Payee account/ }).selectOption('');
   await expect(transferCategory).toHaveValue('food');
   await expect(transferReview).toContainText('Fees use the same category as this transaction.');
+  await editReviewMerchant.click();
+  await inlineMerchantEditor
+    .getByRole('combobox', { name: 'Category', exact: true })
+    .selectOption('');
+  await inlineMerchantEditor.getByRole('button', { name: 'Save merchant', exact: true }).click();
+  await expect(inlineMerchantEditor).toHaveCount(0);
+  await expect(transferCategory).toHaveValue('__uncategorized');
   await transferReview.getByRole('button', { name: /Approve & import/ }).click();
   await expect(page.getByRole('status')).toContainText('Review saved. Message queued for import.');
   const reviewedWater = JSON.parse(store.get(reviewTransferEvent.id)!.parsed!);
@@ -500,8 +670,9 @@ try {
   await expect(transferReview.getByRole('combobox', { name: /^Source account/ })).toHaveValue(
     'checking',
   );
-  await expect(transferCategory).toHaveValue('food');
+  await expect(transferCategory).toHaveValue('__uncategorized');
   await expect(transferNotes).toHaveValue('Water bill\nNovember 2026');
+  await expect(merchantPicker).toHaveValue('Water Utility');
   await page.screenshot({
     path: `${artifactDir}/external-transfer-review.png`,
     fullPage: true,
@@ -595,6 +766,7 @@ try {
   await expect(suggestedTeaching).toContainText('Recognized values are filled in below.');
   expect(store.get(suggestedEvent.id)?.status).toBe('unsupported_format');
   await page.keyboard.press('Escape');
+  await checkSadadSelection(page);
   await page.getByRole('button', { name: learnableMessage, exact: true }).click();
   const teaching = page.locator('.learn-format');
   const teachingReview = page.getByRole('dialog', { name: 'Review message' });
@@ -618,6 +790,7 @@ try {
   });
   const smsText = teaching.getByRole('textbox', { name: 'Received SMS — select a value' });
   await smsText.evaluate((element: HTMLTextAreaElement) => {
+    element.focus();
     const start = element.value.indexOf('Coffee');
     element.setSelectionRange(start, start + 6);
     element.dispatchEvent(new Event('select', { bubbles: true }));
@@ -693,6 +866,7 @@ try {
   }));
   settings.set('templates', [...extraTemplates, { ...learnedTemplate, enabled: false }]);
   await page.getByRole('link', { name: 'Message templates', exact: true }).click();
+  await checkAnnotations(page.locator('main'));
   const learnedCard = page
     .locator('.template-card')
     .filter({ has: page.getByRole('heading', { name: 'Learned receipts', exact: true }) });
@@ -913,6 +1087,7 @@ try {
       await phone.getByRole('textbox', { name: 'Notes', exact: true }).scrollIntoViewIfNeeded();
       await assertPhoneWidth('review-notes');
       await phone.keyboard.press('Escape');
+      if (width === 390) await checkSadadSelection(phone);
     }
   } finally {
     await mobileContext.close();

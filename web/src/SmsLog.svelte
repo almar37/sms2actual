@@ -4,6 +4,12 @@
   import { api, money, when, actions } from './api.js';
   import Icon from './Icon.svelte';
   import LearnFormat from './LearnFormat.svelte';
+  import MerchantEditor, {
+    type MerchantEditorSeed,
+    type MerchantSaveResult,
+  } from './MerchantEditor.svelte';
+  import type { MerchantView } from '../../src/merchant-catalog.js';
+  import { merchantKey, merchantReviewReason } from '../../src/merchant-identity.js';
   let {
     catalog,
     notify,
@@ -20,7 +26,10 @@
     busy = $state(false),
     selected = $state<any>(null),
     form = $state<any>({}),
-    reviewError = $state('');
+    reviewError = $state(''),
+    merchantEditor = $state<MerchantEditorSeed | null>(null),
+    merchantLoading = $state(false),
+    categoryCleared = $state(false);
   let deletion = $state<any>(null),
     deletionPlan = $state<any>(null),
     deletionLoading = $state(false),
@@ -80,12 +89,7 @@
       deletionBusy = false;
     }
   }
-  interface MerchantOption {
-    id: string;
-    payee: string;
-    identifiers: string[];
-    category_id: string | null;
-  }
+  type MerchantOption = Pick<MerchantView, 'id' | 'payee' | 'identifiers' | 'category_id'>;
   let merchants = $state<MerchantOption[]>([]),
     merchantOpen = $state(false),
     merchantIndex = $state(-1);
@@ -103,9 +107,86 @@
   function chooseMerchant(merchant: MerchantOption) {
     form.payee = merchant.payee;
     form.merchantId = merchant.id;
-    if (!linkedTransfer) form.categoryId = merchant.category_id ?? '';
+    if (!linkedTransfer) {
+      form.categoryId = merchant.category_id ?? '';
+      categoryCleared = false;
+    }
     merchantOpen = false;
     merchantIndex = -1;
+  }
+  async function editMerchant() {
+    const eventId = selected.id,
+      payee = form.payee,
+      merchantId = form.merchantId;
+    merchantOpen = false;
+    merchantLoading = true;
+    reviewError = '';
+    try {
+      const available = (await api<{ merchants: MerchantView[] }>('/api/console/merchants'))
+        .merchants;
+      if (selected?.id !== eventId || form.payee !== payee || form.merchantId !== merchantId)
+        return;
+      const existing = available.find((merchant: MerchantOption) =>
+        form.merchantId
+          ? merchant.id === form.merchantId
+          : [merchant.payee, ...merchant.identifiers].some(
+              (value) => merchantKey(value) === merchantKey(form.payee),
+            ),
+      );
+      if (form.merchantId && !existing)
+        throw new Error('This merchant changed. Reopen this message before editing it.');
+      const typedName = form.payee.trim();
+      const descriptor: string = selected.parsed?.payee ?? selected.reviewDraft?.payee ?? '';
+      const descriptorKey = merchantKey(descriptor);
+      const identifiers = [typedName];
+      if (
+        !merchantReviewReason(descriptor) &&
+        descriptorKey !== merchantKey(typedName) &&
+        !available.some((merchant) =>
+          merchant.identifiers.some((identifier) => merchantKey(identifier) === descriptorKey),
+        )
+      )
+        identifiers.unshift(descriptor);
+      merchantEditor = existing ?? {
+        payee: typedName,
+        identifiers,
+        category_id: form.categoryId || null,
+      };
+    } catch (e) {
+      reviewError = (e as Error).message;
+    } finally {
+      merchantLoading = false;
+    }
+  }
+  async function merchantSaved(result: MerchantSaveResult) {
+    const before = selected.actualSync;
+    form.payee = result.merchant.payee;
+    form.merchantId = result.merchant.id;
+    if (!linkedTransfer) {
+      form.categoryId = result.merchant.category_id ?? '';
+      categoryCleared = !result.merchant.category_id;
+    }
+    try {
+      const refreshed = await api('/api/console/events/' + encodeURIComponent(selected.id));
+      merchants = refreshed.merchantOptions;
+      if (imported) {
+        const current = refreshed.actualSync;
+        const expectedRename =
+          before?.revisionWithoutPayee &&
+          current?.revisionWithoutPayee === before.revisionWithoutPayee &&
+          current.form?.payee === result.merchant.payee;
+        if (!current?.revision || (current.revision !== before?.revision && !expectedRename))
+          throw new Error('The transaction changed in Actual. Reopen this message before saving.');
+        selected.actualSync = current;
+      }
+    } catch (e) {
+      reviewError = (e as Error).message;
+      if (imported) selected.actualSync = { ...before, revision: undefined, error: reviewError };
+    }
+    merchantEditor = null;
+    notify(
+      `Merchant saved. ${result.updated ? result.updated + ' SMS payees updated in Actual. ' : ''}Future messages will use this name.`,
+    );
   }
   function merchantKeydown(event: KeyboardEvent) {
     if (event.key === 'Escape' && merchantOpen) {
@@ -188,6 +269,8 @@
       reviewError = '';
       merchantOpen = false;
       merchantIndex = -1;
+      merchantEditor = null;
+      categoryCleared = selected.categoryExplicitlyCleared === true;
       const tx = selected.parsed ?? selected.reviewDraft;
       form = {
         kind: tx?.kind ?? '',
@@ -205,6 +288,7 @@
       };
       if (selected.actualSync?.form) {
         const current = selected.actualSync.form;
+        categoryCleared = !current.categoryId;
         form = {
           ...form,
           kind: current.kind,
@@ -236,7 +320,7 @@
           feeCents: transfer ? Math.round(Number(form.fee) * 100) : 0,
           payee: form.payee,
           merchantId: form.merchantId || undefined,
-          categoryId: !linkedTransfer ? form.categoryId : undefined,
+          categoryId: linkedTransfer ? undefined : categoryCleared ? null : form.categoryId,
           targetAccountId: transfer && form.targetAccountId ? form.targetAccountId : undefined,
           occurredAt:
             selected.input?.receivedAt ??
@@ -559,30 +643,40 @@
               <label for="review-merchant"
                 >{form.kind === 'transfer_in' ? 'Payer' : 'Payee / merchant'}</label
               >
-              <input
-                id="review-merchant"
-                role="combobox"
-                aria-autocomplete="list"
-                aria-expanded={merchantOpen}
-                aria-controls="merchant-options"
-                aria-activedescendant={merchantOpen && merchantIndex >= 0
-                  ? 'merchant-option-' + merchantIndex
-                  : undefined}
-                aria-describedby="merchant-help"
-                autocomplete="off"
-                bind:value={form.payee}
-                maxlength="100"
-                required={form.kind !== 'transfer_in'}
-                onfocus={() => (merchantOpen = true)}
-                onblur={() => (merchantOpen = false)}
-                oninput={() => {
-                  if (form.merchantId && !linkedTransfer) form.categoryId = '';
-                  form.merchantId = '';
-                  merchantOpen = true;
-                  merchantIndex = -1;
-                }}
-                onkeydown={merchantKeydown}
-              />
+              <div class="merchant-input-row">
+                <input
+                  id="review-merchant"
+                  role="combobox"
+                  aria-autocomplete="list"
+                  aria-expanded={merchantOpen}
+                  aria-controls="merchant-options"
+                  aria-activedescendant={merchantOpen && merchantIndex >= 0
+                    ? 'merchant-option-' + merchantIndex
+                    : undefined}
+                  aria-describedby="merchant-help"
+                  autocomplete="off"
+                  bind:value={form.payee}
+                  maxlength="100"
+                  required={form.kind !== 'transfer_in'}
+                  onfocus={() => (merchantOpen = true)}
+                  onblur={() => (merchantOpen = false)}
+                  oninput={() => {
+                    if (form.merchantId && !linkedTransfer) {
+                      form.categoryId = '';
+                      categoryCleared = false;
+                    }
+                    form.merchantId = '';
+                    merchantOpen = true;
+                    merchantIndex = -1;
+                  }}
+                  onkeydown={merchantKeydown}
+                />
+                <button
+                  type="button"
+                  disabled={busy || merchantLoading || !form.payee?.trim()}
+                  onclick={editMerchant}>{merchantLoading ? 'Opening…' : 'Edit merchant'}</button
+                >
+              </div>
               {#if merchantOpen}
                 <div
                   id="merchant-options"
@@ -629,8 +723,14 @@
                   creates a linked transfer.</small
                 ></label
               >{/if}{#if !linkedTransfer}<label class="full"
-                >Category{imported ? ' in Actual' : ''}<select bind:value={form.categoryId}
-                  ><option value="">Use merchant mapping / AI</option
+                >Category{imported ? ' in Actual' : ''}<select
+                  value={categoryCleared ? '__uncategorized' : form.categoryId}
+                  onchange={(event) => {
+                    categoryCleared = event.currentTarget.value === '__uncategorized';
+                    form.categoryId = categoryCleared ? '' : event.currentTarget.value;
+                  }}
+                  ><option value="">Use merchant mapping / AI</option><option
+                    value="__uncategorized">Uncategorized</option
                   >{#each catalog.categories as category (category.id)}<option value={category.id}
                       >{category.name}</option
                     >{/each}</select
@@ -680,6 +780,13 @@
       </details>
     </div>
   </dialog>{/if}
+
+{#if merchantEditor && selected}<MerchantEditor
+    merchant={merchantEditor}
+    {catalog}
+    onsaved={merchantSaved}
+    onclose={() => (merchantEditor = null)}
+  />{/if}
 
 {#if deletion}<dialog
     class="modal"
@@ -770,6 +877,20 @@
   </dialog>{/if}
 
 <style>
+  .merchant-input-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .merchant-input-row input {
+    flex: 1;
+    min-width: 0;
+    margin: 0;
+  }
+  .merchant-input-row button {
+    flex-shrink: 0;
+  }
+
   .merchant-picker {
     position: relative;
     margin-bottom: 20px;

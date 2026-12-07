@@ -7,15 +7,61 @@ export const selectionFields = [
   'fee',
   'to',
   'date',
-  'invoice',
+  'variable',
   'sar',
 ] as const;
 export type SelectionField = (typeof selectionFields)[number];
+export const annotationDescriptions: Record<
+  SelectionField,
+  { label: string; description: string }
+> = {
+  amount: {
+    label: 'Amount',
+    description: 'Required positive transaction amount, without currency.',
+  },
+  merchant: { label: 'Merchant identifier', description: 'Merchant or payee text in the message.' },
+  suffix: {
+    label: 'Account / card suffix',
+    description: 'Three to six digits used to route the account.',
+  },
+  balance: { label: 'Balance', description: 'Account balance after the transaction.' },
+  fee: { label: 'Fee', description: 'Separate fee on a transfer or card payment.' },
+  to: {
+    label: 'Counterparty suffix',
+    description: 'Three to six digits identifying the other account.',
+  },
+  date: {
+    label: 'Message date',
+    description: 'Changing date text. Transactions use the SMS arrival time.',
+  },
+  variable: {
+    label: 'Changing text',
+    description:
+      'One to 300 characters on one line, ignored during import. May repeat in a pattern.',
+  },
+  sar: { label: 'SAR currency', description: 'Matches either SR or SAR.' },
+};
+
+export function normalizeTemplateAnnotations(pattern: string): string {
+  return pattern.replaceAll('{invoice}', '{variable}');
+}
 export interface TextSelection {
   value: string;
   start?: number;
 }
 export type TemplateSelections = Partial<Record<SelectionField, TextSelection>>;
+const moneySelection = /^[\d٠-٩][\d٠-٩,.٬٫]{0,31}$/u;
+const selectionPatterns: Record<SelectionField, RegExp> = {
+  amount: moneySelection,
+  merchant: /^[^\r\n]{1,300}$/u,
+  suffix: /^[\d٠-٩]{3,6}$/u,
+  balance: moneySelection,
+  fee: moneySelection,
+  to: /^[\d٠-٩]{3,6}$/u,
+  date: /^[^\r\n]{1,80}$/u,
+  variable: /^[^\r\n]{1,300}$/u,
+  sar: /^(?:SAR|SR)$/iu,
+};
 
 export function selectionError(message: string, selection: TextSelection): string | undefined {
   const { value, start } = selection;
@@ -31,6 +77,29 @@ export function selectionError(message: string, selection: TextSelection): strin
     return 'This text occurs more than once. Select the intended occurrence in the SMS.';
 }
 
+export function selectionFieldError(
+  message: string,
+  field: SelectionField,
+  selection: TextSelection,
+): string | undefined {
+  const error = selectionError(message, selection);
+  if (error) return error;
+  if (!selectionPatterns[field].test(selection.value))
+    return field === 'sar'
+      ? 'Select SR or SAR from the SMS.'
+      : `Select a valid ${annotationDescriptions[field].label.toLocaleLowerCase()} from the SMS.`;
+  const start = selection.start ?? message.indexOf(selection.value);
+  const before = message[start - 1] ?? '',
+    after = message[start + selection.value.length] ?? '';
+  if (
+    ['amount', 'balance', 'fee', 'suffix', 'to'].includes(field) &&
+    /[\d٠-٩.,٬٫]/u.test(before + after)
+  )
+    return 'Select the complete number from the SMS.';
+  if (field === 'sar' && /\p{L}/u.test(before + after))
+    return 'Select the complete currency label from the SMS.';
+}
+
 export function patternFromSelections(message: string, selections: TemplateSelections): string {
   if (!selections.amount?.value) throw new Error('Select the amount from the SMS.');
   // Literal braces would be interpreted as placeholders by the template compiler.
@@ -39,24 +108,8 @@ export function patternFromSelections(message: string, selections: TemplateSelec
     .flatMap((field) => {
       const selection = selections[field];
       if (!selection?.value) return [];
-      const error = selectionError(message, selection);
+      const error = selectionFieldError(message, field, selection);
       if (error) throw new Error(`${field}: ${error}`);
-      if (field === 'invoice' && !/^[\d٠-٩]{1,64}$/u.test(selection.value))
-        throw new Error('invoice: Select the complete invoice number, up to 64 digits.');
-      if (field === 'sar' && !/^(?:SAR|SR)$/iu.test(selection.value))
-        throw new Error('sar: Select SR or SAR from the SMS.');
-      const start = selection.start ?? message.indexOf(selection.value);
-      if (['amount', 'balance', 'fee', 'suffix', 'to', 'invoice'].includes(field)) {
-        const before = message[start - 1] ?? '',
-          after = message[start + selection.value.length] ?? '';
-        if (/[\d٠-٩.,٬٫]/u.test(before) || /[\d٠-٩.,٬٫]/u.test(after))
-          throw new Error(`${field}: Select the complete number from the SMS.`);
-      }
-      if (
-        field === 'sar' &&
-        /\p{L}/u.test((message[start - 1] ?? '') + (message[start + selection.value.length] ?? ''))
-      )
-        throw new Error('sar: Select the complete currency label from the SMS.');
       return [
         {
           field,

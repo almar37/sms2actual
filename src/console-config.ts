@@ -6,6 +6,7 @@ import { ignoredSmsReason, parseSms, type ParseResult } from './parser.js';
 import type { ParserConfig } from './parsing/config.js';
 import { messageArrivalTime, normalizeMessage } from './parsing/extractors.js';
 import { resolveSmsSource } from './sms-source.js';
+import { normalizeTemplateAnnotations, type SelectionField } from './template-selection.js';
 
 export const actionSchema = z.enum([
   'purchase',
@@ -114,7 +115,10 @@ export const templateSchema = z
         message: 'Add flagged phrases or an extraction pattern',
       });
   })
-  .transform(({ dateFormat: _dateFormat, ...template }) => template);
+  .transform(({ dateFormat: _dateFormat, ...template }) => ({
+    ...template,
+    pattern: normalizeTemplateAnnotations(template.pattern),
+  }));
 export type MessageTemplate = z.infer<typeof templateSchema>;
 
 export class ConsoleConfig {
@@ -125,6 +129,18 @@ export class ConsoleConfig {
     store.db.exec(
       'CREATE TABLE IF NOT EXISTS console_settings(key TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS console_overrides(event_id TEXT PRIMARY KEY,value TEXT NOT NULL)',
     );
+    store.db.transaction(() => {
+      const templates = this.get<MessageTemplate[]>('templates');
+      if (!templates?.some((template) => template.pattern?.includes('{invoice}'))) return;
+      this.set(
+        'templates',
+        templates.map((template) =>
+          template.pattern?.includes('{invoice}')
+            ? { ...template, pattern: normalizeTemplateAnnotations(template.pattern) }
+            : template,
+        ),
+      );
+    })();
   }
   get<T>(key: string): T | undefined {
     const row = this.store.db.prepare('SELECT value FROM console_settings WHERE key=?').get(key) as
@@ -228,7 +244,7 @@ export class ConsoleConfig {
   }
 }
 
-const fields: Record<string, string> = {
+const fields: Record<SelectionField, string> = {
   amount: '(?<amount>[\\d٠-٩][\\d٠-٩,.٬٫]{0,31})',
   merchant: '(?<merchant>.{1,300}?)',
   suffix: '(?<suffix>[\\d٠-٩]{3,6})',
@@ -236,29 +252,32 @@ const fields: Record<string, string> = {
   fee: '(?<fee>[\\d٠-٩][\\d٠-٩,.٬٫]{0,31})',
   to: '(?<to>[\\d٠-٩]{3,6})',
   date: '(?<date>.{1,80}?)',
-  invoice: '[\\d٠-٩]{1,64}',
+  variable: '[^\\n]{1,300}?',
   sar: '(?:SAR|SR)',
 };
 export function compileMessageTemplate(pattern: string) {
-  const parts = normalizeMessage(pattern).split(/(\{[a-z]+\})/g);
+  const parts = normalizeMessage(normalizeTemplateAnnotations(pattern)).split(/(\{[a-z]+\})/g);
   const used = new Set<string>();
   let source = '';
   for (const [index, part] of parts.entries()) {
     if (part.startsWith('{')) {
       const key = part.slice(1, -1);
-      if (!fields[key] || used.has(key)) throw new Error(`Unknown or repeated field: ${part}`);
+      const expression = Object.hasOwn(fields, key) ? fields[key as SelectionField] : undefined;
+      if (!expression || (used.has(key) && key !== 'variable'))
+        throw new Error(`Unknown or repeated field: ${part}`);
       used.add(key);
-      source += fields[key];
+      source += expression;
     } else if (index > 0 && index < parts.length - 1 && !part.trim()) {
       const previous = parts[index - 1],
         next = parts[index + 1];
       const currencyAmount =
         (previous === '{sar}' && next === '{amount}') ||
         (previous === '{amount}' && next === '{sar}');
-      const invoiceDate = previous === '{invoice}' && next === '{date}' && part.includes('\n');
-      if (!currencyAmount && !invoiceDate)
+      const variableLines =
+        part.includes('\n') && (previous === '{variable}' || next === '{variable}');
+      if (!currencyAmount && !variableLines)
         throw new Error('Separate fields with fixed wording or punctuation');
-      source += invoiceDate ? '\\n+' : part.replace(/\s+/g, '\\s+');
+      source += variableLines ? '\\n+' : part.replace(/\s+/g, '\\s+');
     } else source += part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
   }
   if (!used.has('amount')) throw new Error('A template must include {amount}');

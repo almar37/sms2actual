@@ -3,14 +3,15 @@
   import { onMount } from 'svelte';
   import { api, when } from './api.js';
   import Icon from './Icon.svelte';
+  import MerchantEditor, { type MerchantSaveResult } from './MerchantEditor.svelte';
+  import type { MerchantView } from '../../src/merchant-catalog.js';
   let { catalog, notify }: { catalog: any; notify: (message: string) => void } = $props();
-  let merchants = $state<any[]>([]),
+  let merchants = $state<MerchantView[]>([]),
     search = $state(''),
-    form = $state<any>(null),
-    deleting = $state<any>(null),
+    form = $state<{ merchant?: MerchantView } | null>(null),
+    deleting = $state<MerchantView | null>(null),
     busy = $state(false),
-    error = $state(''),
-    formError = $state('');
+    error = $state('');
   const filtered = $derived(
     merchants.filter((m) =>
       (m.payee + ' ' + m.identifiers.join(' ')).toLowerCase().includes(search.toLowerCase()),
@@ -18,39 +19,17 @@
   );
   async function load() {
     try {
-      merchants = (await api('/api/console/merchants')).merchants;
+      merchants = (await api<{ merchants: MerchantView[] }>('/api/console/merchants')).merchants;
     } catch (e) {
       error = (e as Error).message;
     }
   }
-  async function save(event: SubmitEvent) {
-    event.preventDefault();
-    busy = true;
-    formError = '';
-    try {
-      const result = await api(
-        '/api/console/merchants',
-        {
-          id: form.id,
-          identifiers: form.identifiers
-            .split('\n')
-            .map((s: string) => s.trim())
-            .filter(Boolean),
-          payee: form.payee,
-          categoryId: form.categoryId || null,
-        },
-        'PUT',
-      );
-      form = null;
-      notify(
-        `Merchant saved. ${result.updated ? result.updated + ' SMS payees updated in Actual. ' : ''}Future messages will use this name.`,
-      );
-      await load();
-    } catch (e) {
-      formError = (e as Error).message;
-    } finally {
-      busy = false;
-    }
+  async function saved(result: MerchantSaveResult) {
+    form = null;
+    notify(
+      `Merchant saved. ${result.updated ? result.updated + ' SMS payees updated in Actual. ' : ''}Future messages will use this name.`,
+    );
+    await load();
   }
   async function recheck() {
     busy = true;
@@ -69,7 +48,7 @@
   async function remove() {
     busy = true;
     try {
-      await api('/api/console/merchants/' + encodeURIComponent(deleting.id), undefined, 'DELETE');
+      await api('/api/console/merchants/' + encodeURIComponent(deleting!.id), undefined, 'DELETE');
       deleting = null;
       notify('Merchant removed from sms2actual.');
       await load();
@@ -79,18 +58,8 @@
       busy = false;
     }
   }
-  function edit(m?: any) {
-    formError = '';
-    form = m
-      ? {
-          id: m.id,
-          identifiers: m.identifiers.join('\n'),
-          payee: m.payee,
-          categoryId: m.conflict ? '' : (m.category_id ?? ''),
-          existing: true,
-          customName: true,
-        }
-      : { identifiers: '', payee: '', categoryId: '', existing: false, customName: false };
+  function edit(merchant?: MerchantView) {
+    form = { merchant };
   }
   onMount(() => {
     void load();
@@ -218,51 +187,9 @@
       </div>
     </div>
   </dialog>{/if}
-{#if form}<dialog class="modal" use:modal onclose={() => (form = null)} aria-label="Edit merchant">
-    <div class="drawer-heading">
-      <h2>{form.existing ? 'Edit merchant' : 'Remember a merchant'}</h2>
-      <button class="icon-button" aria-label="Close merchant editor" onclick={() => (form = null)}
-        ><Icon name="close" /></button
-      >
-    </div>
-    <form class="panel-body" onsubmit={save}>
-      {#if formError}<div class="error" role="alert">{formError}</div>{/if}
-      <label
-        >Identifying phrases<textarea
-          bind:value={form.identifiers}
-          rows="4"
-          required
-          oninput={(e) => {
-            if (!form.customName) form.payee = e.currentTarget.value.split('\n')[0] ?? '';
-          }}></textarea><small
-          >One phrase per line. A phrase matches anywhere in the parsed merchant name, ignoring case
-          and punctuation. The longest saved phrase wins when phrases overlap. Each phrase belongs
-          to one merchant.</small
-        ></label
-      ><label
-        >Preferred name / payee<input
-          bind:value={form.payee}
-          oninput={() => (form.customName = true)}
-          maxlength="100"
-          required
-        /></label
-      >
-      <div class="form-grid">
-        <label
-          >Category<select bind:value={form.categoryId}
-            ><option value="">Uncategorized / use AI</option
-            >{#each catalog.categories.filter((c: any) => !c.isIncome) as category (category.id)}<option
-                value={category.id}>{category.name}</option
-              >{/each}</select
-          ></label
-        >
-      </div>
-      <div class="form-actions">
-        <button type="button" onclick={() => (form = null)}>Cancel</button><button
-          class="primary"
-          disabled={busy}
-          >{busy ? 'Saving…' : 'Save merchant'}<Icon name="check" size={16} /></button
-        >
-      </div>
-    </form>
-  </dialog>{/if}
+{#if form}<MerchantEditor
+    merchant={form.merchant}
+    {catalog}
+    onsaved={saved}
+    onclose={() => (form = null)}
+  />{/if}

@@ -140,6 +140,23 @@ function fixture(fee = 0) {
   };
 }
 describe('message to Actual synchronization', () => {
+  it('permits a merchant rename refresh while retaining dates, fee fields, and row identities in its revision', async () => {
+    const f = fixture(29);
+    const before = await f.read();
+    f.rows[0]!.payeeName = 'Preferred merchant';
+    const renamed = await f.read();
+    expect(renamed.revision).not.toBe(before.revision);
+    expect(renamed.revisionWithoutPayee).toBe(before.revisionWithoutPayee);
+    f.rows[0]!.date = '2026-11-08';
+    const moved = await f.read();
+    expect(moved.form.occurredAt).toBe(renamed.form.occurredAt);
+    expect(moved.revisionWithoutPayee).not.toBe(renamed.revisionWithoutPayee);
+    f.rows[0]!.date = '2026-11-07';
+    f.rows[1]!.notes = 'Concurrent fee edit';
+    expect((await f.read()).revisionWithoutPayee).not.toBe(renamed.revisionWithoutPayee);
+    await expect(f.save(renamed.form, renamed.revision)).rejects.toThrow('changed in Actual');
+    expect(f.actual.updateTransactions).not.toHaveBeenCalled();
+  });
   it('loads current Actual fields and updates the same transaction using SMS arrival time', async () => {
     const f = fixture();
     const before = await f.read();

@@ -1609,62 +1609,108 @@ describe('console financial safeguards', () => {
     ).toHaveLength(1);
     await app.close();
   });
-  it('keeps an imported transaction uncategorized when saving notes beside a saved merchant default', async () => {
-    const { app, headers, store, actual } = await server();
-    const merchant = store.merchants.save(undefined, 'Known Store', ['STORE'], 'food');
-    actual.transactions = async (accountId) =>
-      accountId === 'checking'
-        ? [
-            {
-              id: 'known-import',
-              accountId,
-              date: '2026-11-05',
-              amount: -2500,
-              payeeName: 'Known Store',
-            },
-          ]
-        : [];
-    const updates = vi.fn(async () => {});
-    actual.updateTransactions = updates;
-    const { id } = store.enqueue({ sender: 'SAB', message: 'Known SMS', receivedAt: now });
-    store.update(id, 'imported', {
-      actualTransactionId: 'known-import',
-      parsed: {
-        bank: 'sab',
-        kind: 'purchase',
-        accountAlias: '1234',
-        amountCents: -2500,
-        feeCents: 0,
-        payee: 'Known Store',
-        occurredAt: now,
-        note: '',
-        importCategoryId: null,
-      },
-    });
-    const detail = await app.inject({ url: `/api/console/events/${id}`, headers });
-    const response = await app.inject({
-      method: 'POST',
-      url: `/api/console/events/${id}/action`,
-      headers,
-      payload: {
-        kind: 'purchase',
-        accountId: 'checking',
-        amountCents: 2500,
-        payee: merchant.payee,
-        merchantId: merchant.id,
-        categoryId: '',
-        occurredAt: now,
-        notes: 'Reviewed notes',
-        actualRevision: detail.json().actualSync.revision,
-      },
-    });
-    expect(response.statusCode, response.body).toBe(200);
-    expect(updates).toHaveBeenCalledWith([
-      expect.objectContaining({ id: 'known-import', categoryId: null, notes: 'Reviewed notes' }),
-    ]);
-    expect(store.merchants.get(merchant.id)?.category_id).toBe('food');
-    await app.close();
-  });
+  it.each([
+    [null, undefined],
+    ['', 'food'],
+  ] as const)(
+    'honors reviewed category %j after selecting a saved merchant',
+    async (categoryId, expected) => {
+      const { app, headers, store, processor, imports, ai } = await server();
+      const merchant = store.merchants.save(undefined, 'Favorite Bakery', ['BAKERY PAY'], 'food');
+      const enrich = vi.spyOn(ai, 'enrich');
+      const { id } = store.enqueue({
+        sender: 'SAB',
+        message: 'Unknown bakery payment',
+        receivedAt: now,
+      });
+      store.update(id, 'needs_review');
+      const response = await app.inject({
+        method: 'POST',
+        url: `/api/console/events/${id}/action`,
+        headers,
+        payload: {
+          kind: 'purchase',
+          accountId: 'checking',
+          amountCents: 2500,
+          payee: merchant.payee,
+          merchantId: merchant.id,
+          categoryId,
+          occurredAt: now,
+        },
+      });
+      expect(response.statusCode, response.body).toBe(200);
+      await processor.tick();
+      expect(imports).toHaveBeenCalledWith('checking', [
+        expect.objectContaining({ payee_name: merchant.payee, category: expected }),
+      ]);
+      expect(enrich).not.toHaveBeenCalled();
+      const detail = await app.inject({ url: `/api/console/events/${id}`, headers });
+      expect(detail.json()).toMatchObject({
+        categoryId: expected ?? null,
+        categoryExplicitlyCleared: categoryId === null,
+      });
+      await app.close();
+    },
+  );
+  it.each([null, ''])(
+    'keeps an imported transaction uncategorized when saving notes beside a saved merchant default (%j)',
+    async (categoryId) => {
+      const { app, headers, store, actual } = await server();
+      const merchant = store.merchants.save(undefined, 'Known Store', ['STORE'], 'food');
+      actual.transactions = async (accountId) =>
+        accountId === 'checking'
+          ? [
+              {
+                id: 'known-import',
+                accountId,
+                date: '2026-11-05',
+                amount: -2500,
+                payeeName: 'Known Store',
+              },
+            ]
+          : [];
+      const updates = vi.fn(async () => {});
+      actual.updateTransactions = updates;
+      const { id } = store.enqueue({ sender: 'SAB', message: 'Known SMS', receivedAt: now });
+      store.update(id, 'imported', {
+        actualTransactionId: 'known-import',
+        parsed: {
+          bank: 'sab',
+          kind: 'purchase',
+          accountAlias: '1234',
+          amountCents: -2500,
+          feeCents: 0,
+          payee: 'Known Store',
+          occurredAt: now,
+          note: '',
+          importCategoryId: null,
+        },
+      });
+      const detail = await app.inject({ url: `/api/console/events/${id}`, headers });
+      const response = await app.inject({
+        method: 'POST',
+        url: `/api/console/events/${id}/action`,
+        headers,
+        payload: {
+          kind: 'purchase',
+          accountId: 'checking',
+          amountCents: 2500,
+          payee: merchant.payee,
+          merchantId: merchant.id,
+          categoryId,
+          occurredAt: now,
+          notes: 'Reviewed notes',
+          actualRevision: detail.json().actualSync.revision,
+        },
+      });
+      expect(response.statusCode, response.body).toBe(200);
+      expect(updates).toHaveBeenCalledWith([
+        expect.objectContaining({ id: 'known-import', categoryId: null, notes: 'Reviewed notes' }),
+      ]);
+      expect(store.merchants.get(merchant.id)?.category_id).toBe('food');
+      await app.close();
+    },
+  );
   it('creates an uncategorized exact merchant from a new Inbox name', async () => {
     const { app, headers, store, processor, imports } = await server();
     const { id } = store.enqueue({
@@ -2514,46 +2560,68 @@ describe('learn unsupported SMS formats', () => {
     expect(imports).toHaveBeenCalledTimes(2);
     await app.close();
   });
-  it('learns invoice and currency selections and imports a changed invoice through the queue', async () => {
-    const { app, headers, store, processor, settings, imports } = await server();
-    const invoiceMessage =
-      'Receipt shop=Coffee; charged=SAR25.50; card=1234; invoice=000123\n2026-01-02 01:23';
-    const id = store.enqueue({ sender: 'SAB', message: invoiceMessage, receivedAt: now }).id;
-    await processor.tick();
-    const response = await app.inject({
-      method: 'POST',
-      url: `/api/console/events/${id}/learn`,
-      headers,
-      payload: {
-        name: 'Invoice receipts',
-        kind: 'purchase',
-        categoryId: 'food',
-        selections: {
-          amount: { value: '25.50' },
-          merchant: { value: 'Coffee' },
-          suffix: { value: '1234' },
-          invoice: { value: '000123' },
-          sar: { value: 'SAR' },
+  it.each(['variable', 'invoice'] as const)(
+    'learns %s selections and imports a changed invoice through the queue',
+    async (selectionField) => {
+      const { app, headers, store, processor, settings, imports } = await server();
+      const invoiceMessage =
+        'Receipt shop=Coffee; charged=SAR25.50; card=1234; invoice=000123\n2026-01-02 01:23';
+      const id = store.enqueue({ sender: 'SAB', message: invoiceMessage, receivedAt: now }).id;
+      await processor.tick();
+      const conflict = await app.inject({
+        method: 'POST',
+        url: `/api/console/events/${id}/learn`,
+        headers,
+        payload: {
+          name: 'Conflicting changing text',
+          kind: 'purchase',
+          selections: {
+            amount: { value: '25.50' },
+            merchant: { value: 'Coffee' },
+            suffix: { value: '1234' },
+            invoice: { value: '000123' },
+            variable: { value: '000123' },
+          },
         },
-      },
-    });
-    expect(response.statusCode, response.body).toBe(200);
-    expect(settings.templates()[0]?.pattern).toBe(
-      'Receipt shop={merchant}; charged={sar}{amount}; card={suffix}; invoice={invoice}\n{date}',
-    );
-    await processor.tick();
-    expect(store.get(id)?.status).toBe('imported');
-    const future = store.enqueue({
-      sender: 'SAB',
-      message: invoiceMessage.replace('SAR25.50', 'SR40.00').replace('000123', '987654321'),
-      receivedAt: '2026-11-06T00:10:00+03:00',
-    });
-    await processor.tick();
-    expect(store.get(future.id)?.status).toBe('imported');
-    expect(imports).toHaveBeenCalledTimes(2);
-    expect(imports.mock.calls.at(-1)?.[1][0]).toMatchObject({ amount: -4000, category: 'food' });
-    await app.close();
-  });
+      });
+      expect(conflict.statusCode).toBe(400);
+      expect(settings.templates()).toHaveLength(0);
+      expect(store.get(id)?.status).toBe('unsupported_format');
+      const response = await app.inject({
+        method: 'POST',
+        url: `/api/console/events/${id}/learn`,
+        headers,
+        payload: {
+          name: 'Invoice receipts',
+          kind: 'purchase',
+          categoryId: 'food',
+          selections: {
+            amount: { value: '25.50' },
+            merchant: { value: 'Coffee' },
+            suffix: { value: '1234' },
+            [selectionField]: { value: '000123' },
+            sar: { value: 'SAR' },
+          },
+        },
+      });
+      expect(response.statusCode, response.body).toBe(200);
+      expect(settings.templates()[0]?.pattern).toBe(
+        'Receipt shop={merchant}; charged={sar}{amount}; card={suffix}; invoice={variable}\n{date}',
+      );
+      await processor.tick();
+      expect(store.get(id)?.status).toBe('imported');
+      const future = store.enqueue({
+        sender: 'SAB',
+        message: invoiceMessage.replace('SAR25.50', 'SR40.00').replace('000123', '987654321'),
+        receivedAt: '2026-11-06T00:10:00+03:00',
+      });
+      await processor.tick();
+      expect(store.get(future.id)?.status).toBe('imported');
+      expect(imports).toHaveBeenCalledTimes(2);
+      expect(imports.mock.calls.at(-1)?.[1][0]).toMatchObject({ amount: -4000, category: 'food' });
+      await app.close();
+    },
+  );
   it('rejects invalid selections and unsafe rules without saving or queuing anything', async () => {
     const { app, headers, store, processor, settings, imports } = await server();
     const id = store.enqueue({ sender: 'SAB', message, receivedAt: now }).id;
