@@ -2514,6 +2514,46 @@ describe('learn unsupported SMS formats', () => {
     expect(imports).toHaveBeenCalledTimes(2);
     await app.close();
   });
+  it('learns invoice and currency selections and imports a changed invoice through the queue', async () => {
+    const { app, headers, store, processor, settings, imports } = await server();
+    const invoiceMessage =
+      'Receipt shop=Coffee; charged=SAR25.50; card=1234; invoice=000123\n2026-01-02 01:23';
+    const id = store.enqueue({ sender: 'SAB', message: invoiceMessage, receivedAt: now }).id;
+    await processor.tick();
+    const response = await app.inject({
+      method: 'POST',
+      url: `/api/console/events/${id}/learn`,
+      headers,
+      payload: {
+        name: 'Invoice receipts',
+        kind: 'purchase',
+        categoryId: 'food',
+        selections: {
+          amount: { value: '25.50' },
+          merchant: { value: 'Coffee' },
+          suffix: { value: '1234' },
+          invoice: { value: '000123' },
+          sar: { value: 'SAR' },
+        },
+      },
+    });
+    expect(response.statusCode, response.body).toBe(200);
+    expect(settings.templates()[0]?.pattern).toBe(
+      'Receipt shop={merchant}; charged={sar}{amount}; card={suffix}; invoice={invoice}\n{date}',
+    );
+    await processor.tick();
+    expect(store.get(id)?.status).toBe('imported');
+    const future = store.enqueue({
+      sender: 'SAB',
+      message: invoiceMessage.replace('SAR25.50', 'SR40.00').replace('000123', '987654321'),
+      receivedAt: '2026-11-06T00:10:00+03:00',
+    });
+    await processor.tick();
+    expect(store.get(future.id)?.status).toBe('imported');
+    expect(imports).toHaveBeenCalledTimes(2);
+    expect(imports.mock.calls.at(-1)?.[1][0]).toMatchObject({ amount: -4000, category: 'food' });
+    await app.close();
+  });
   it('rejects invalid selections and unsafe rules without saving or queuing anything', async () => {
     const { app, headers, store, processor, settings, imports } = await server();
     const id = store.enqueue({ sender: 'SAB', message, receivedAt: now }).id;

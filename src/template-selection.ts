@@ -7,6 +7,8 @@ export const selectionFields = [
   'fee',
   'to',
   'date',
+  'invoice',
+  'sar',
 ] as const;
 export type SelectionField = (typeof selectionFields)[number];
 export interface TextSelection {
@@ -39,13 +41,22 @@ export function patternFromSelections(message: string, selections: TemplateSelec
       if (!selection?.value) return [];
       const error = selectionError(message, selection);
       if (error) throw new Error(`${field}: ${error}`);
+      if (field === 'invoice' && !/^[\d٠-٩]{1,64}$/u.test(selection.value))
+        throw new Error('invoice: Select the complete invoice number, up to 64 digits.');
+      if (field === 'sar' && !/^(?:SAR|SR)$/iu.test(selection.value))
+        throw new Error('sar: Select SR or SAR from the SMS.');
       const start = selection.start ?? message.indexOf(selection.value);
-      if (['amount', 'balance', 'fee', 'suffix', 'to'].includes(field)) {
+      if (['amount', 'balance', 'fee', 'suffix', 'to', 'invoice'].includes(field)) {
         const before = message[start - 1] ?? '',
           after = message[start + selection.value.length] ?? '';
         if (/[\d٠-٩.,٬٫]/u.test(before) || /[\d٠-٩.,٬٫]/u.test(after))
           throw new Error(`${field}: Select the complete number from the SMS.`);
       }
+      if (
+        field === 'sar' &&
+        /\p{L}/u.test((message[start - 1] ?? '') + (message[start + selection.value.length] ?? ''))
+      )
+        throw new Error('sar: Select the complete currency label from the SMS.');
       return [
         {
           field,

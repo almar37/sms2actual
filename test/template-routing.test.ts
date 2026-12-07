@@ -100,3 +100,56 @@ describe('phrase-first message routing', () => {
     });
   });
 });
+
+describe('saved Al Rajhi SADAD templates', () => {
+  const sadad = template({
+    id: 'sadad',
+    name: 'AlRajhi Sadad',
+    bank: 'alrajhi',
+    kind: 'purchase',
+    flaggedStrings: undefined,
+    pattern:
+      'سداد فاتورة\nمن:{suffix}\nمبلغ:{sar} {amount}\nمفوتر:002\nالخدمة:{merchant}\nالفاتورة:{invoice}\n{date}',
+  });
+  const message = (currency: string, invoice: string) =>
+    `سداد فاتورة\nمن:1234\nمبلغ:${currency} 206.67\nمفوتر:002\nالخدمة:الشركة السعودية للكهرباء\nالفاتورة:${invoice}\n\u061c7/12/26 08:33`;
+  const parseSadad = (raw: string) =>
+    parseConfiguredSms(raw, receivedAt, banks, 'AlRajhiBank', parsing, [sadad], true);
+
+  it.each([
+    ['SR', '000123456789'],
+    ['SAR', '987654321012'],
+    ['sar', '٠٠١٢٣٤٥٦٧٨٩٠'],
+  ])('matches %s with invoice %s using the same saved template', (currency, invoice) => {
+    const result = parseSadad(message(currency, invoice));
+    expect(result).toMatchObject({
+      type: 'transaction',
+      templateId: 'sadad',
+      transaction: {
+        bank: 'alrajhi',
+        kind: 'purchase',
+        amountCents: -20667,
+        accountAlias: '1234',
+        payee: 'الشركة السعودية للكهرباء',
+        occurredAt: '2026-11-29T12:00:00.000+03:00',
+      },
+    });
+    if (result.type === 'transaction') {
+      expect(result.transaction).not.toHaveProperty('invoice');
+      expect(result.transaction).not.toHaveProperty('sar');
+    }
+  });
+
+  it.each([
+    ['USD', '000123456789'],
+    ['SAR', '123ABC'],
+    ['SAR', '123.45'],
+    ['SAR', ''],
+    ['SAR', '1'.repeat(65)],
+  ])('holds malformed %s / %s messages for review', (currency, invoice) => {
+    expect(parseSadad(message(currency, invoice))).toMatchObject({
+      type: 'needs_review',
+      reason: 'malformed_notification',
+    });
+  });
+});

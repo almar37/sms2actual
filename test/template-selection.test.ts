@@ -88,3 +88,77 @@ describe('message arrival dates in literal SMS templates', () => {
     expect(template).not.toHaveProperty('dateFormat');
   });
 });
+
+describe('invoice numbers and SAR labels in literal SMS templates', () => {
+  it('teaches complete invoice and currency selections as changing values', () => {
+    const pattern = patternFromSelections('Paid SR 25 invoice 000123\n7/12/26 08:33', {
+      amount: { value: '25' },
+      invoice: { value: '000123' },
+      sar: { value: 'SR' },
+      date: { value: '7/12/26 08:33' },
+    });
+    expect(pattern).toBe('Paid {sar} {amount} invoice {invoice}\n{date}');
+    const groups = compileMessageTemplate(pattern).exec(
+      'Paid sar 99 invoice ٠٠٠٤٥٦\n8/12/26 09:00',
+    )?.groups;
+    expect(groups).toMatchObject({ amount: '99', date: '8/12/26 09:00' });
+    expect(groups).not.toHaveProperty('invoice');
+    expect(groups).not.toHaveProperty('sar');
+    expect(compileMessageTemplate('Paid {amount} {sar}').test('Paid 25 SAR')).toBe(true);
+    expect(compileMessageTemplate('Paid {sar}{amount}').test('Paid SAR25')).toBe(true);
+    expect(compileMessageTemplate('Paid {amount}{sar}').test('Paid 25SR')).toBe(true);
+    expect(
+      patternFromSelections('Paid SAR25', { amount: { value: '25' }, sar: { value: 'SAR' } }),
+    ).toBe('Paid {sar}{amount}');
+    expect(compileMessageTemplate(pattern).test('Paid SAR 25 invoice 123 456')).toBe(false);
+  });
+
+  it.each(['ABC', '123.45', '1e10', '1'.repeat(65)])(
+    'rejects an invalid selected invoice number %s',
+    (invoice) => {
+      expect(() =>
+        patternFromSelections(`Paid 25 invoice ${invoice}`, {
+          amount: { value: '25' },
+          invoice: { value: invoice },
+        }),
+      ).toThrow(/invoice/);
+    },
+  );
+
+  it('rejects partial invoice numbers and currency labels', () => {
+    expect(() =>
+      patternFromSelections('Paid 25 invoice 000123', {
+        amount: { value: '25' },
+        invoice: { value: '123' },
+      }),
+    ).toThrow(/complete number/);
+    expect(() =>
+      patternFromSelections('Paid XSR 25', {
+        amount: { value: '25' },
+        sar: { value: 'SR' },
+      }),
+    ).toThrow(/complete currency/);
+    expect(() =>
+      patternFromSelections('Paid USD 25', {
+        amount: { value: '25' },
+        sar: { value: 'USD' },
+      }),
+    ).toThrow(/SR or SAR/);
+  });
+
+  it.each([
+    'Paid {amount} {merchant}',
+    'Paid {amount} invoice {invoice} {date}',
+    'Paid {amount} merchant {merchant}\n{date}',
+    'Paid {amount} invoice {invoice} repeat {invoice}',
+  ])('keeps ambiguous or repeated fields invalid in %s', (pattern) => {
+    expect(() => compileMessageTemplate(pattern)).toThrow();
+  });
+
+  it('retains exact invoice and currency matches in existing literal templates', () => {
+    const expression = compileMessageTemplate('Paid SR {amount} invoice 000123');
+    expect(expression.test('Paid SR 25 invoice 000123')).toBe(true);
+    expect(expression.test('Paid SAR 25 invoice 000123')).toBe(false);
+    expect(expression.test('Paid SR 25 invoice 000456')).toBe(false);
+  });
+});

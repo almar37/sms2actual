@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { api, actions } from './api.js';
+  import { selectionFields } from '../../src/template-selection.js';
   import Icon from './Icon.svelte';
   let { catalog, notify }: { catalog: any; notify: (message: string) => void } = $props();
   let data = $state<any>({ templates: [], grammar: [], bankTemplates: [] }),
@@ -21,11 +22,10 @@
     preview?.templateId === form.id &&
       preview?.type === (form.kind === 'ignored' ? 'ignored' : 'transaction'),
   );
-  const fields = ['amount', 'merchant', 'suffix', 'balance', 'fee', 'to', 'date'];
   const fieldsForKind = $derived(
     form.kind === 'ignored'
       ? []
-      : fields.filter(
+      : selectionFields.filter(
           (field) =>
             !['to', 'fee'].includes(field) ||
             ['transfer_in', 'transfer_out', 'card_payment'].includes(form.kind),
@@ -317,7 +317,11 @@
               <label
                 >Replace selected text with<select bind:value={selectedField}
                   >{#each fieldsForKind as field (field)}<option value={field}
-                      >{'{' + field + '}'}</option
+                      >{'{' + field + '}'}{field === 'invoice'
+                        ? ' — changing invoice number'
+                        : field === 'sar'
+                          ? ' — SR / SAR'
+                          : ''}</option
                     >{/each}</select
                 ></label
               ><button type="button" onclick={insertField}>Replace selection</button>
@@ -327,7 +331,8 @@
               the bank’s fixed wording. Use {'{suffix}'} for the receiving account on transfer-in messages
               and {'{to}'} for the payer account suffix. With flagged phrases, leave the pattern empty
               to use the shared extractors. {'{date}'} captures text while the transaction uses the SMS
-              arrival time.</small
+              arrival time. Use {'{invoice}'} for a changing invoice number, which is ignored during import,
+              and {'{sar}'} for either SR or SAR.</small
             >{/if}
         </div>
       </div>

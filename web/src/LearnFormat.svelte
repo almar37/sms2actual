@@ -34,6 +34,8 @@
     fee: 'Fee',
     to: 'Counterparty suffix',
     date: 'Changing message text',
+    invoice: 'Changing invoice number',
+    sar: 'SAR currency (SR or SAR)',
   };
   const draft = $derived.by(() => {
     if (kind === 'ignored') return { pattern: '', error: '' };
@@ -94,8 +96,8 @@
       change.
     </p>{/if}
   <p class="muted small">
-    Select the values in the received SMS, or copy them exactly into the boxes below. Keep currency
-    symbols and labels outside the selection.
+    Select the values in the received SMS, or copy them exactly into the boxes below. Keep labels
+    outside the selection and select the amount without its currency.
   </p>
   <label
     >Received SMS — select a value<textarea
@@ -160,6 +162,11 @@
                 (key === 'merchant' && ['purchase', 'refund'].includes(kind))}
               oninput={(e) => update(key, e.currentTarget.value)}
             />
+            {#if key === 'invoice'}<small
+                >Invoice numbers may vary between matches and are ignored during import.</small
+              >{:else if key === 'sar'}<small
+                >Select SR or SAR so either spelling matches future messages.</small
+              >{/if}
             {#if invalid}<small id={'learn-error-' + key} class="error-text">{invalid}</small>{/if}
           </label>
         {/each}

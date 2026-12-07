@@ -236,17 +236,29 @@ const fields: Record<string, string> = {
   fee: '(?<fee>[\\d٠-٩][\\d٠-٩,.٬٫]{0,31})',
   to: '(?<to>[\\d٠-٩]{3,6})',
   date: '(?<date>.{1,80}?)',
+  invoice: '[\\d٠-٩]{1,64}',
+  sar: '(?:SAR|SR)',
 };
 export function compileMessageTemplate(pattern: string) {
-  if (/\}\s*\{/.test(pattern)) throw new Error('Separate fields with fixed wording or punctuation');
+  const parts = normalizeMessage(pattern).split(/(\{[a-z]+\})/g);
   const used = new Set<string>();
   let source = '';
-  for (const part of normalizeMessage(pattern).split(/(\{[a-z]+\})/g)) {
+  for (const [index, part] of parts.entries()) {
     if (part.startsWith('{')) {
       const key = part.slice(1, -1);
       if (!fields[key] || used.has(key)) throw new Error(`Unknown or repeated field: ${part}`);
       used.add(key);
       source += fields[key];
+    } else if (index > 0 && index < parts.length - 1 && !part.trim()) {
+      const previous = parts[index - 1],
+        next = parts[index + 1];
+      const currencyAmount =
+        (previous === '{sar}' && next === '{amount}') ||
+        (previous === '{amount}' && next === '{sar}');
+      const invoiceDate = previous === '{invoice}' && next === '{date}' && part.includes('\n');
+      if (!currencyAmount && !invoiceDate)
+        throw new Error('Separate fields with fixed wording or punctuation');
+      source += invoiceDate ? '\\n+' : part.replace(/\s+/g, '\\s+');
     } else source += part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
   }
   if (!used.has('amount')) throw new Error('A template must include {amount}');

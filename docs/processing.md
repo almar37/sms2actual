@@ -47,6 +47,8 @@ Deleted messages can be restored by resubmitting them. Move the inbox checkpoint
 
 Open an `unsupported_format` message and use **Teach this format**. The message appears once in a selectable text box. Select a value, choose its field under **Assign selected text to**, and press **Use selected text**, or copy the exact value into its labeled box. The amount is required and purchases and refunds also require a merchant. Account/card suffixes route the message using your existing account rules. Include changing balances, fees, and account suffixes. Recognized dates inside the message become text placeholders automatically. The transaction uses the original SMS arrival timestamp. Other unmarked wording stays fixed in future matches.
 
+Choose **Changing invoice number** to let one template match payments with different invoice numbers. The resulting `{invoice}` field accepts invoice digits and is ignored during import. Choose **SAR currency (SR or SAR)** for the currency text to match either spelling through `{sar}`. Both fields are also available under **Replace selected text with** when editing a saved template.
+
 Text absent from the SMS turns its box red. Repeated strings require selecting a specific occurrence. The server independently rejects invalid offsets, overlaps, partial numbers, invalid field types, ambiguous routes, and templates already matching the example. Saving persists a literal, bounded template and queues the original SMS in one database transaction. Future matching messages follow the normal durable import flow. The rule cannot override ignored OTP or declined messages. This teaches supported bank wording; it does not enable unknown senders or review-only banks.
 
 ## How inbox sync works
